@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Из Москвы в Беларусь на машине</title>
+<meta name="description" content="Автомобильный маршрут из Москвы по Беларуси: три варианта по длительности, схема, остановки и места с описаниями.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600&family=Sofia+Sans+Condensed:wght@600&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<header>
+<h1>Из Москвы в Беларусь на машине</h1>
+<p class="lead">Замки, пуща, сталинский ампир и заводские муралы. Выбери, сколько дней есть, и маршрут соберётся сам.</p>
+</header>
+
+<section aria-label="Вариант маршрута">
+<div class="picker-wrap">
+<div class="glow" id="glow" aria-hidden="true"></div>
+<div class="groove picker" id="picker" role="radiogroup" aria-label="Длительность поездки">
+<div class="fill-box"><div class="liquid" id="fill"><div class="sheen"></div></div></div>
+<div class="options" id="options"></div>
+</div>
+</div>
+<div class="summary">
+<dl class="stats">
+<div><dd>≈ <span id="km"></span></dd><dt>км туда и обратно</dt></div>
+<div><dd id="days"></dd><dt id="days-label"></dt></div>
+<div><dd id="count"></dd><dt id="count-label"></dt></div>
+</dl>
+<p class="line" id="line"></p>
+</div>
+</section>
+
+<section aria-label="Схема маршрута">
+<div class="map-wrap"><svg id="map" viewBox="0 0 950 500" role="img"></svg></div>
+<p class="note">Пунктир: обратная дорога по М1. Схема приблизительная.</p>
+</section>
+
+<section aria-label="Остановки">
+<ol class="rail" id="stops"></ol>
+</section>
+
+<section class="tips">
+<h2>Перед выездом</h2>
+<dl id="tips"></dl>
+<p class="note">Километраж и время в пути приблизительные. Режим работы музеев, правила на границе и условия страховки могли измениться: перепроверь перед поездкой.</p>
+</section>
+</main>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
