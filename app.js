@@ -191,9 +191,9 @@
   /* ---------- Состояние ---------- */
   const state = { city: null, place: null };
   const F = new Set((store.get('f') || '').split('|').filter(t => P.tags.some(x => x[0] === t)));
-  let route = [], fresh = null;
+  let route = [], fresh = null, round = store.get('mode') !== 'one'; // round: считать ли обратную дорогу в Москву
   const valid = a => a.filter((id, i) => byId[id] && a.indexOf(id) === i);
-  const seq = () => [0].concat(route.map(id => byId[id].k), 0);
+  const seq = () => [0].concat(route.map(id => byId[id].k), round ? [0] : []);
   const legs = () => { const s = seq(), out = []; for (let i = 0; i < s.length - 1; i++) out.push({ km: KM[s[i]][s[i + 1]], min: MIN[s[i]][s[i + 1]] }); return out; };
   const shown = c => c.places.filter(p => !F.size || p.tags.some(t => F.has(t)));
   const hours = c => shown(c).reduce((a, p) => a + p.h, 0);
@@ -205,11 +205,15 @@
       const a = s[i], b = s[i + 1], d = { km: KM[a][k] + KM[k][b] - KM[a][b], min: MIN[a][k] + MIN[k][b] - MIN[a][b], i, a, b };
       if (!best || d.km < best.km) best = d;
     }
+    if (!round) { // в одну сторону город можно ещё и дописать в конец
+      const a = s[s.length - 1], d = { km: KM[a][k], min: MIN[a][k], i: s.length - 1, a, b: null };
+      if (!best || d.km < best.km) best = d;
+    }
     return best;
   };
   // Тот же набор городов в порядке без лишних петель (перебор разворотов и перестановок)
   function better() {
-    const cost = r => { let s = 0, a = 0; r.forEach(k => { s += KM[a][k]; a = k; }); return s + KM[a][0]; };
+    const cost = r => { let s = 0, a = 0; r.forEach(k => { s += KM[a][k]; a = k; }); return s + (round ? KM[a][0] : 0); };
     const was = route.map(id => byId[id].k), base = cost(was);
     let r = was.slice(), c = base, go = true, guard = 0;
     while (go && guard++ < 60) {
@@ -226,7 +230,7 @@
         if (tc < c - 0.5) { r = t; c = tc; go = true; }
       }
     }
-    if (was.indexOf(r[0]) > was.indexOf(r[r.length - 1])) r.reverse();
+    if (round && was.indexOf(r[0]) > was.indexOf(r[r.length - 1])) r.reverse();
     return { save: base - cost(r), ids: r.map(k => cities[k - 1].id) };
   }
 
@@ -238,7 +242,9 @@
   const places = n => n + ' ' + plural(n, 'место', 'места', 'мест');
 
   /* ---------- Метки на карте ---------- */
-  const pinsEl = $('pins'), pins = [], marks = [];
+  const pinsEl = $('pins'), legsEl = $('legs'), pins = [], marks = [], legEls = [];
+  let ui = [], uiDirty = true;
+  addEventListener('resize', () => { uiDirty = true; });
   const mk = (cls, html, lat, lon) => {
     const el = document.createElement('button'), w = M.proj(lat, lon);
     el.type = 'button'; el.className = cls; el.innerHTML = html;
@@ -263,8 +269,9 @@
   });
 
   /* ---------- Линия маршрута: сначала схема, затем дороги от OSRM ---------- */
-  const lineCache = {}, homeCache = {};
-  let line = null, lineT = 0;
+  const lineCache = {}, homeCache = {}, FR = [0.5, 0.38, 0.62, 0.26, 0.74];
+  const SPOTS = [[0, 0], [0, 1], [0, -1], [1, 0], [2, 0], [1, 1], [1, -1], [2, 1], [2, -1], [3, 0], [4, 0]]; // [номер доли из FR, сторона]
+  let line = null, home = null, lineT = 0;
   const world = a => { const f = new Float64Array(a.length * 2); a.forEach((p, i) => { const w = M.proj(p[0], p[1]); f[2 * i] = w[0]; f[2 * i + 1] = w[1]; }); return f; };
   const decode = s => {
     const out = [];
@@ -273,22 +280,53 @@
     while (i < s.length) { la += next(); lo += next(); out.push([la / 1e5, lo / 1e5]); }
     return out;
   };
+  // Точки для подписи участка: середина пути между вершинами a и b и запасные места рядом
+  const along = (f, a, b) => {
+    const cum = [0];
+    for (let i = a; i < b; i++) cum.push(cum[cum.length - 1] + Math.hypot(f[2 * i + 2] - f[2 * i], f[2 * i + 3] - f[2 * i + 1]));
+    const tot = cum[cum.length - 1];
+    return FR.map(t => {
+      if (!tot) return [f[2 * a], f[2 * a + 1]];
+      const d = t * tot;
+      let i = 1;
+      while (i < cum.length - 1 && cum[i] < d) i++;
+      const u = (d - cum[i - 1]) / (cum[i] - cum[i - 1] || 1), j = a + i - 1;
+      return [f[2 * j] + (f[2 * j + 2] - f[2 * j]) * u, f[2 * j + 1] + (f[2 * j + 3] - f[2 * j + 1]) * u];
+    });
+  };
+  const prep = L => { L.lab = []; for (let i = 0; i < L.cut.length - 1; i++) L.lab.push(along(L.f, L.cut[i], Math.max(L.cut[i], L.cut[i + 1]))); return L; };
+  const mkLine = way => prep({ way, f: world(way), cut: way.map((p, i) => i), real: false, asked: false });
+  // Дорога от OSRM: геометрия плюс номера вершин, в которых линия проходит через каждый город
   const osrm = w => ask('/route/v1/driving/' + w.map(p => p[1] + ',' + p[0]).join(';') + '?overview=full&geometries=polyline', j => j.routes && j.routes[0])
-    .then(j => world(decode(j.routes[0].geometry)));
+    .then(j => {
+      const f = world(decode(j.routes[0].geometry)), n = f.length / 2, cut = [0];
+      let from = 0;
+      for (let i = 1; i < w.length - 1; i++) {
+        const loc = ((j.waypoints || [])[i] || {}).location, p = loc ? M.proj(loc[1], loc[0]) : M.proj(w[i][0], w[i][1]);
+        let best = from, bd = Infinity;
+        for (let v = from; v < n; v++) {
+          const d = Math.hypot(f[2 * v] - p[0], f[2 * v + 1] - p[1]);
+          if (d < bd) { bd = d; best = v; if (d < 3e-5) break; }
+        }
+        cut.push(best); from = best;
+      }
+      cut.push(n - 1);
+      return { f, cut };
+    });
   function drawRoute(now) {
     clearTimeout(lineT);
-    if (!route.length) { line = null; M.draw(); return; }
+    if (!route.length) { line = home = null; M.draw(); return; }
     const key = route.join('.'), last = route[route.length - 1];
-    const way = [P.start.at].concat(route.map(id => byId[id].at)), home = [way[way.length - 1], P.start.at];
-    const L = line = lineCache[key] || (lineCache[key] = { out: world(way), back: world(home), real: false, asked: false });
+    const L = line = lineCache[key] || (lineCache[key] = mkLine([P.start.at].concat(route.map(id => byId[id].at))));
+    const B = home = homeCache[last] || (homeCache[last] = mkLine([byId[last].at, P.start.at]));
     M.draw();
-    if (L.asked) return;
-    lineT = setTimeout(() => { // пауза, чтобы не дёргать сервер на каждое нажатие
-      L.asked = true;
-      const h = homeCache[last] || (homeCache[last] = osrm(home));
-      h.catch(() => { delete homeCache[last]; });
-      Promise.all([osrm(way), h]).then(r => { L.out = r[0]; L.back = r[1]; L.real = true; M.draw(); }).catch(() => { L.asked = false; });
-    }, now ? 0 : 600);
+    if (L.asked && (B.asked || !round)) return;
+    const load = X => {
+      if (X.asked) return;
+      X.asked = true;
+      osrm(X.way).then(r => { X.f = r.f; X.cut = r.cut; X.real = true; prep(X); M.draw(); }).catch(() => { X.asked = false; });
+    };
+    lineT = setTimeout(() => { load(L); if (round) load(B); }, now ? 0 : 600); // пауза, чтобы не дёргать сервер на каждое нажатие
   }
   function path(f) {
     const [W, H] = M.size(), k = 2 ** M.st.z, ox = W / 2 - M.st.x * k, oy = H / 2 - M.st.y * k, m = 40;
@@ -324,9 +362,46 @@
       const a = q.ns, t = a.length < 2 ? String(a[0] || '') : a[a.length - 1] - a[0] === a.length - 1 ? a[0] + '-' + a[a.length - 1] : a.join(',');
       if (q.b.t !== t) { q.b.t = t; q.b.el.firstChild.textContent = t; q.b.el.classList.toggle('multi', a.length > 1); }
     });
-    const d = line ? path(line.out) : '';
-    $('l-out').setAttribute('d', d); $('l-case').setAttribute('d', d); $('l-back').setAttribute('d', line ? path(line.back) : '');
+    const d = line ? path(line.f) : '';
+    $('l-out').setAttribute('d', d); $('l-case').setAttribute('d', d); $('l-back').setAttribute('d', round && home ? path(home.f) : '');
     $('lines').classList.toggle('sch', !line || !line.real);
+
+    // Подписи участков на линии: километры и время. Прячутся, если не помещаются между соседними метками.
+    const [W, H] = M.size(), far = z < 8.6, boxes = (far ? taken.filter(q => q.ns.length).map(q => q.p) : []).concat([M.screen(start.x, start.y)]).map(p => [p[0] - 12, p[1] - 12, p[0] + 12, p[1] + 12]);
+    if (uiDirty) { // кнопки поверх карты: подписи под них не заезжают
+      const m = $('map').getBoundingClientRect();
+      ui = [$('sumbar'), document.querySelector('.ctl')].map(e => { const r = e.getBoundingClientRect(); return [r.left - m.left - 4, r.top - m.top - 4, r.right - m.left + 4, r.bottom - m.top + 4]; });
+      uiDirty = false;
+    }
+    ui.forEach(r => boxes.push(r));
+    const nb = boxes.length;
+    const L = line ? legs() : [], items = [];
+    if (line) for (let i = 0; i < route.length; i++) items.push({ l: L[i], pts: line.lab[i], a: i ? marks[byId[route[i - 1]].k - 1] : start, b: marks[byId[route[i]].k - 1] });
+    if (line && round && home) items.push({ l: L[L.length - 1], pts: home.lab[0], a: marks[byId[route[route.length - 1]].k - 1], b: start, back: true });
+    items.forEach((it, i) => {
+      while (legEls.length <= i) { const el = document.createElement('div'); el.className = 'lg'; el.hidden = true; legsEl.appendChild(el); legEls.push({ el, t: '' }); }
+      const g = legEls[i], t = (it.back ? '<i>обратно</i>' : '') + `<b>${exact ? '' : '≈ '}${num(it.l.km)} км</b><span>${dur(it.l.min)}</span>`;
+      const pa = M.screen(it.a.x, it.a.y), pb = M.screen(it.b.x, it.b.y);
+      const len = Math.hypot(pb[0] - pa[0], pb[1] - pa[1]);
+      let at = null;
+      if (it.pts && len >= 36) {
+        if (g.t !== t) { g.t = t; g.el.innerHTML = t; g.el.hidden = false; g.w = g.el.offsetWidth; g.h = g.el.offsetHeight; }
+        let nx = (pa[1] - pb[1]) / len, ny = (pb[0] - pa[0]) / len; // нормаль к участку, смотрит вверх
+        if (ny > 0) { nx = -nx; ny = -ny; }
+        const side = Math.abs(nx) * g.w / 2 + Math.abs(ny) * g.h / 2 + 12;
+        for (const [fi, o] of SPOTS) { // сначала на самой линии, затем сбоку от неё
+          const p = M.screen(it.pts[fi][0], it.pts[fi][1]), c = [p[0] + nx * side * o, p[1] + ny * side * o];
+          const r = [c[0] - g.w / 2 - 2, c[1] - g.h / 2 - 2, c[0] + g.w / 2 + 2, c[1] + g.h / 2 + 2];
+          if (r[0] < 4 || r[1] < 4 || r[2] > W - 4 || r[3] > H - 4 || boxes.some(q => r[0] < q[2] && r[2] > q[0] && r[1] < q[3] && r[3] > q[1])) continue;
+          at = c; boxes.push(r); break;
+        }
+      }
+      g.el.hidden = !at;
+      if (at) g.el.style.transform = `translate(${at[0].toFixed(1)}px,${at[1].toFixed(1)}px) translate(-50%,-50%)`;
+    });
+    for (let i = items.length; i < legEls.length; i++) legEls[i].el.hidden = true;
+    // Точки городов вне маршрута уступают место подписям
+    taken.forEach(q => { if (!q.ns.length && boxes.slice(nb).some(r => q.p[0] > r[0] - 6 && q.p[0] < r[2] + 6 && q.p[1] > r[1] - 6 && q.p[1] < r[3] + 6)) q.b.el.classList.add('hid'); });
   };
 
   /* ---------- Фото с Wikimedia Commons ---------- */
@@ -359,14 +434,14 @@
   /* ---------- Шапка: итоги, готовые наборы, фильтры ---------- */
   let tot = null, totRaf = 0;
   function head() {
-    const L = route.length ? legs() : [], cs = route.map(id => byId[id]);
+    const L = route.length ? legs() : [], cs = route.map(id => byId[id]), dir = round ? 'туда и обратно' : 'в одну сторону';
     const to = { km: L.reduce((a, l) => a + l.km, 0), min: L.reduce((a, l) => a + l.min, 0), h: cs.reduce((a, c) => a + hours(c), 0) };
     const from = tot || to, t0 = performance.now(), ms = calm || !tot ? 0 : 450;
     const paint = v => {
       const days = route.length ? Math.max(1, Math.round((v.min / 60 + v.h) / 11)) : 0, ap = exact ? '' : '≈ ';
-      $('tot').innerHTML = `<div><b>${ap}${num(v.km)} км</b><span>туда и обратно</span></div><div><b>${ap}${num(v.min / 60)} ч</b><span>за рулём</span></div>` +
+      $('tot').innerHTML = `<div><b>${ap}${num(v.km)} км</b><span>${dir}</span></div><div><b>${ap}${num(v.min / 60)} ч</b><span>за рулём</span></div>` +
         `<div><b>≈ ${num(v.h)} ч</b><span>на осмотр</span></div><div><b>≈ ${days}</b><span>${plural(days, 'день', 'дня', 'дней')}</span></div>`;
-      $('sumbar').innerHTML = route.length ? `${route.length} ${plural(route.length, 'город', 'города', 'городов')} · ${ap}${num(v.km)} км · ${ap}${num(v.min / 60)} ч<span> за рулём</span>` : 'Маршрут пуст';
+      $('sumbar').innerHTML = route.length ? `<span>${route.length} ${plural(route.length, 'город', 'города', 'городов')} · </span>${ap}${num(v.km)} км ${dir} · ${ap}${num(v.min / 60)} ч<span> за рулём</span>` : 'Маршрут пуст';
     };
     cancelAnimationFrame(totRaf);
     const step = t => {
@@ -375,8 +450,16 @@
       if (p < 1) totRaf = requestAnimationFrame(step);
     };
     step(t0);
-    tot = to;
+    tot = to; uiDirty = true;
     $('note').textContent = exact ? '' : 'Пока это оценка по прямой: точные километры и время по дорогам подтянутся сами, когда ответит сервер маршрутов.';
+    if (!route.length) $('split').textContent = '';
+    else {
+      const k = byId[route[route.length - 1]].k, back = { km: KM[k][0], min: MIN[k][0] }, way = `${byId[route[route.length - 1]].name} → ${P.start.name}`;
+      $('split').textContent = round
+        ? `Туда ${legText({ km: to.km - back.km, min: to.min - back.min })}, обратно (${way}) ${legText(back)}.`
+        : `Обратная дорога не считается: это ещё ${legText(back)} (${way}).`;
+    }
+    $('mode').innerHTML = [['round', 'Туда и обратно'], ['one', 'В одну сторону']].map(m => `<button type="button" class="chip" data-mode="${m[0]}" aria-pressed="${(m[0] === 'round') === round}">${m[1]}</button>`).join('');
     const key = route.join('.');
     $('tabs').innerHTML = P.presets.map(x => `<button type="button" class="chip" data-preset="${x.id}" aria-pressed="${x.route.join('.') === key}">${esc(x.name)}</button>`).join('');
     $('filt').innerHTML = P.tags.map(t => `<button type="button" class="chip" data-tag="${esc(t[0])}" aria-pressed="${F.has(t[0])}">${esc(t[1])}</button>`).join('');
@@ -394,14 +477,14 @@
     };
     const n = route.reduce((a, id) => a + shown(byId[id]).length, 0);
     let h = `<section class="sec"><h2>Мой маршрут${route.length ? ` <small>${route.length} ${plural(route.length, 'город', 'города', 'городов')}, ${places(n)}${F.size ? ' по фильтру' : ''}</small>` : ''}</h2>` + (route.length
-      ? `<ol class="way"><li class="end">${esc(P.start.name)}</li>${route.map(row).join('')}<li class="leg">${legText(L[L.length - 1])}</li><li class="end">${esc(P.start.name)}</li></ol>`
+      ? `<ol class="way"><li class="end">${esc(P.start.name)}</li>${route.map(row).join('')}${round ? `<li class="leg">обратно ${legText(L[L.length - 1])}</li><li class="end">${esc(P.start.name)}</li>` : ''}</ol>`
       : '<p class="empty">Пока пусто. Добавь города из списка ниже или начни с готового набора.</p>') +
       (opt && opt.save >= 30 ? `<p class="hint">Если переставить города, выйдет на ${num(opt.save)} км короче. <button type="button" class="text" data-act="sort">Переставить</button></p>` : '') +
       (route.length ? '<p class="under"><button type="button" class="text" data-act="clear">Очистить маршрут</button></p>' : '') + '</section>';
     const rest = cities.filter(c => !route.includes(c.id)).map(c => ({ c, d: detour(c.k), n: shown(c).length }));
     const list = rest.filter(x => x.n).sort((a, b) => a.d.km - b.d.km), gone = rest.length - list.length;
     const add = x => {
-      const c = x.c, d = x.d, how = !route.length ? `${exact ? '' : '≈ '}${num(KM[0][c.k])} км от Москвы` : d.km < 12 ? '<em>по пути</em>' : `крюк <em>+${num(d.km)} км</em> · +${dur(d.min)}`;
+      const c = x.c, d = x.d, how = !route.length ? `${exact ? '' : '≈ '}${num(KM[0][c.k])} км от Москвы` : d.b == null ? `дальше <em>+${num(d.km)} км</em> · +${dur(d.min)}` : d.km < 12 ? '<em>по пути</em>' : `крюк <em>+${num(d.km)} км</em> · +${dur(d.min)}`;
       return `<li class="city" data-city="${c.id}"><button type="button" class="open"><span class="ring"></span><span><span class="name">${esc(c.name)}</span><span class="meta">${how} · ${F.size ? `${x.n} из ${c.places.length} мест` : places(x.n)}</span><span class="sum">${esc(c.sum)}</span></span></button>` +
         `<span class="acts"><button type="button" data-act="add" aria-label="Добавить в маршрут: ${esc(c.name)}">+</button></span></li>`;
     };
@@ -415,10 +498,12 @@
   function cityView(c) {
     const k = route.indexOf(c.id), L = legs(), vis = shown(c), hid = c.places.length - vis.length;
     let ctx;
-    if (k >= 0) ctx = `<div><dt>Откуда</dt><dd>${esc(k ? byId[route[k - 1]].name : P.start.name)} · ${legText(L[k])}</dd></div><div><dt>Дальше</dt><dd>${esc(k < route.length - 1 ? byId[route[k + 1]].name : P.start.name)} · ${legText(L[k + 1])}</dd></div>`;
+    if (k >= 0) ctx = `<div><dt>Откуда</dt><dd>${esc(k ? byId[route[k - 1]].name : P.start.name)} · ${legText(L[k])}</dd></div><div><dt>Дальше</dt><dd>${L[k + 1] ? `${esc(k < route.length - 1 ? byId[route[k + 1]].name : P.start.name)} · ${legText(L[k + 1])}` : 'конец маршрута'}</dd></div>`;
     else {
       const d = detour(c.k);
-      ctx = route.length ? `<div><dt>Заезд</dt><dd>${d.km < 12 ? 'по пути' : `крюк +${num(d.km)} км · +${dur(d.min)}`}, на участке ${esc(nameOf(d.a))} → ${esc(nameOf(d.b))}</dd></div>` : `<div><dt>Заезд</dt><dd>${legText({ km: KM[0][c.k], min: MIN[0][c.k] })} от Москвы</dd></div>`;
+      ctx = !route.length ? `<div><dt>Заезд</dt><dd>${legText({ km: KM[0][c.k], min: MIN[0][c.k] })} от Москвы</dd></div>`
+        : d.b == null ? `<div><dt>Заезд</dt><dd>в конец маршрута: +${num(d.km)} км · +${dur(d.min)} после точки «${esc(nameOf(d.a))}»</dd></div>`
+        : `<div><dt>Заезд</dt><dd>${d.km < 12 ? 'по пути' : `крюк +${num(d.km)} км · +${dur(d.min)}`}, на участке ${esc(nameOf(d.a))} → ${esc(nameOf(d.b))}</dd></div>`;
     }
     ctx += `<div><dt>Осмотр</dt><dd>${vis.length ? '≈ ' + hrs(hours(c)) + ', ' + places(vis.length) : 'нет мест по фильтру'}</dd></div>`;
     const nav = (id, t) => id ? `<button type="button" class="back" data-go="${id}">${t.replace('%', esc(byId[id].name))}</button>` : '';
@@ -456,7 +541,7 @@
       b.el.hidden = b.n < 0 && !shown(byId[b.city]).length;
     });
     document.querySelectorAll('.place').forEach(e => e.classList.toggle('on', +e.dataset.place === state.place));
-    history.replaceState(null, '', '#' + [route.join('.') || '-', state.city, state.place].filter(x => x != null).join('/'));
+    history.replaceState(null, '', '#' + [(route.join('.') || '-') + (round ? '' : '~'), state.city, state.place].filter(x => x != null).join('/'));
     M.draw();
   }
   function focus(now) {
@@ -511,6 +596,15 @@
     change(P.presets.find(x => x.id === b.dataset.preset).route, true);
     if (was) $('panel').scrollTop = 0;
   };
+  $('mode').onclick = e => {
+    const b = e.target.closest('[data-mode]');
+    if (!b || (b.dataset.mode === 'round') === round) return;
+    round = b.dataset.mode === 'round';
+    store.set('mode', round ? 'round' : 'one');
+    drawRoute(true); head(); view(true);
+    const el = $('mode').querySelector('[aria-pressed=true]');
+    if (el) el.focus({ preventScroll: true });
+  };
   $('filt').onclick = e => {
     const b = e.target.closest('[data-tag]');
     if (!b) return;
@@ -531,7 +625,9 @@
   $('zout').onclick = () => M.zoom(-1);
   $('zfit').onclick = $('sumbar').onclick = () => go(null, null);
 
-  const h = decodeURIComponent(location.hash.slice(1)).split('/'), pre = P.presets.find(x => x.id === h[0]), saved = store.get('route');
+  const h = decodeURIComponent(location.hash.slice(1)).split('/');
+  if (h[0]) { round = !h[0].endsWith('~'); h[0] = h[0].replace(/~$/, ''); } // «~» в адресе: считать в одну сторону
+  const pre = P.presets.find(x => x.id === h[0]), saved = store.get('route');
   if (pre) route = pre.route.slice();
   else if (h[0] === '-') route = [];
   else if (h[0] && valid(h[0].split('.')).length) route = valid(h[0].split('.'));
@@ -541,5 +637,5 @@
   try { fill.apply(null, JSON.parse(store.get(mkey))); } catch (e) {}
   drawRoute(true); head(); view(); focus(true);
   if (!exact) table();
-  window.trip = { state, cities, KM, MIN, get route() { return route; }, get exact() { return exact; } };
+  window.trip = { state, cities, KM, MIN, get route() { return route; }, get exact() { return exact; }, get round() { return round; } };
 })();

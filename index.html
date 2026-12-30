@@ -18,6 +18,8 @@
 <h1>Из Москвы в Беларусь</h1>
 <p class="lead">Собери свой маршрут и считай километры.</p>
 <div class="tot" id="tot"></div>
+<div class="seg" id="mode" role="group" aria-label="Как считать дорогу"></div>
+<p class="fine split" id="split"></p>
 <p class="fine note" id="note"></p>
 <div class="bar"><span>Готовые</span><div class="chips" id="tabs"></div></div>
 <div class="bar"><span>Интересы</span><div class="chips" id="filt"></div></div>
@@ -28,6 +30,7 @@
 <div class="map" id="map" aria-label="Карта маршрута">
 <div class="tiles" id="tiles"></div>
 <svg class="lines" id="lines" aria-hidden="true"><path id="l-back"/><path id="l-case"/><path id="l-out"/></svg>
+<div class="legs" id="legs" aria-hidden="true"></div>
 <div class="pins" id="pins"></div>
 </div>
 <button type="button" class="sumbar" id="sumbar" title="Показать весь маршрут"></button>
