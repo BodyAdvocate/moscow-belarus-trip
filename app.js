@@ -1,5 +1,5 @@
 (() => {
-  const D = window.ROUTE, G = window.GEO, ids = D.variants.map(v => v.id);
+  const D = window.ROUTE, G = window.GEO, P = window.PLAN;
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const plural = (n, a, b, c) => { const x = n % 10, y = n % 100; return x === 1 && y !== 11 ? a : x >= 2 && x <= 4 && (y < 12 || y > 14) ? b : c; };
@@ -153,42 +153,118 @@
     return M;
   }
 
-  /* ---------- Состояние и данные ---------- */
+  /* ---------- Данные: города, места, расстояния ---------- */
   const M = window.tripMap = createMap($('map'), $('tiles'));
   M.onalt = () => { $('attr2').textContent = ' · CARTO'; };
-  const state = { v: 1, stop: null, place: null };
-  const cur = () => D.variants[state.v];
-  const stops = () => D.stops.filter(s => s.in.includes(cur().id));
-  const at = p => G.places[p.name];
-  const km = (a, b) => Math.hypot((a[0] - b[0]) * 111, (a[1] - b[1]) * 111 * Math.cos(a[0] * Math.PI / 180));
-  // Места одной остановки, собранные в группы по расстоянию (км) до первого места группы
-  const groups = (s, r) => {
-    const g = [];
-    s.places.forEach(p => { const c = at(p), h = g.find(x => km(x[0], c) < r); if (h) h.push(c); else g.push([c]); });
-    return (G.flip[cur().id] || []).includes(s.id) ? g.reverse() : g;
+  const lib = {};
+  D.stops.forEach(s => s.places.forEach(p => { const g = G.places[p.name]; lib[p.name] = Object.assign({}, p, { at: [g[0], g[1]], q: g.slice(2), h: P.hours[p.name] || 1 }); }));
+  const cities = P.cities.map((c, i) => Object.assign({}, c, { k: i + 1, places: c.places.map(p => typeof p === 'string' ? lib[p] : p) }));
+  const byId = {};
+  cities.forEach(c => { byId[c.id] = c; });
+  const store = { get: k => { try { return localStorage.getItem('mbt.' + k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem('mbt.' + k, v); } catch (e) {} } };
+
+  // Матрица «откуда-куда»: 0 это Москва, дальше города по порядку. Сначала оценка по прямой, затем дороги от OSRM.
+  const pts = [P.start.at].concat(cities.map(c => c.at));
+  const hav = (a, b) => { const r = Math.PI / 180, x = (b[1] - a[1]) * r * Math.cos((a[0] + b[0]) * r / 2), y = (b[0] - a[0]) * r; return Math.hypot(x, y) * 6371; };
+  const KM = pts.map(a => pts.map(b => hav(a, b) * 1.14)), MIN = KM.map(r => r.map(k => k / (55 + 35 * Math.min(1, k / 250)) * 60));
+  const mkey = 'm' + pts.map(p => p.join()).join(';').split('').reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+  let exact = false;
+  function fill(km, min) {
+    if (!Array.isArray(km) || !Array.isArray(min) || km.length !== pts.length || min.length !== pts.length) return false;
+    for (let i = 0; i < pts.length; i++) for (let j = 0; j < pts.length; j++) {
+      if (i !== j && km[i] && min[i] && km[i][j] > 0 && min[i][j] > 0) { KM[i][j] = km[i][j]; MIN[i][j] = min[i][j]; }
+    }
+    return exact = true;
+  }
+  // Два открытых сервера OSRM: если первый не отвечает, спрашиваем второй
+  const HOSTS = ['https://router.project-osrm.org', 'https://routing.openstreetmap.de/routed-car'];
+  const ask = (path, ok, i = 0) => fetch(HOSTS[i] + path).then(r => r.json()).then(j => { if (j.code !== 'Ok' || !ok(j)) throw new Error(j.code); return j; })
+    .catch(e => { if (i + 1 < HOSTS.length) return ask(path, ok, i + 1); throw e; });
+  function table() {
+    ask('/table/v1/driving/' + pts.map(p => p[1] + ',' + p[0]).join(';') + '?annotations=distance,duration', j => j.distances && j.durations)
+      .then(j => {
+        const km = j.distances.map(r => r.map(v => v == null ? 0 : Math.round(v / 100) / 10)), min = j.durations.map(r => r.map(v => v == null ? 0 : Math.round(v / 6) / 10));
+        if (fill(km, min)) { store.set(mkey, JSON.stringify([km, min])); head(); view(true); }
+      }).catch(() => {});
+  }
+
+  /* ---------- Состояние ---------- */
+  const state = { city: null, place: null };
+  const F = new Set((store.get('f') || '').split('|').filter(t => P.tags.some(x => x[0] === t)));
+  let route = [], fresh = null;
+  const valid = a => a.filter((id, i) => byId[id] && a.indexOf(id) === i);
+  const seq = () => [0].concat(route.map(id => byId[id].k), 0);
+  const legs = () => { const s = seq(), out = []; for (let i = 0; i < s.length - 1; i++) out.push({ km: KM[s[i]][s[i + 1]], min: MIN[s[i]][s[i + 1]] }); return out; };
+  const shown = c => c.places.filter(p => !F.size || p.tags.some(t => F.has(t)));
+  const hours = c => shown(c).reduce((a, p) => a + p.h, 0);
+  // Лучшее место для вставки города в текущий порядок и цена такого заезда
+  const detour = k => {
+    const s = seq();
+    let best = null;
+    for (let i = 0; i < s.length - 1; i++) {
+      const a = s[i], b = s[i + 1], d = { km: KM[a][k] + KM[k][b] - KM[a][b], min: MIN[a][k] + MIN[k][b] - MIN[a][b], i, a, b };
+      if (!best || d.km < best.km) best = d;
+    }
+    return best;
   };
+  // Тот же набор городов в порядке без лишних петель (перебор разворотов и перестановок)
+  function better() {
+    const cost = r => { let s = 0, a = 0; r.forEach(k => { s += KM[a][k]; a = k; }); return s + KM[a][0]; };
+    const was = route.map(id => byId[id].k), base = cost(was);
+    let r = was.slice(), c = base, go = true, guard = 0;
+    while (go && guard++ < 60) {
+      go = false;
+      for (let i = 0; i < r.length; i++) for (let j = i + 1; j < r.length; j++) {
+        const t = r.slice(0, i).concat(r.slice(i, j + 1).reverse(), r.slice(j + 1)), tc = cost(t);
+        if (tc < c - 0.5) { r = t; c = tc; go = true; }
+      }
+      for (let i = 0; i < r.length; i++) for (let j = 0; j < r.length; j++) {
+        if (i === j) continue;
+        const t = r.slice(), x = t.splice(i, 1)[0];
+        t.splice(j, 0, x);
+        const tc = cost(t);
+        if (tc < c - 0.5) { r = t; c = tc; go = true; }
+      }
+    }
+    if (was.indexOf(r[0]) > was.indexOf(r[r.length - 1])) r.reverse();
+    return { save: base - cost(r), ids: r.map(k => cities[k - 1].id) };
+  }
+
+  /* ---------- Формат ---------- */
+  const num = n => Math.round(n).toLocaleString('ru-RU');
+  const dur = m => { m = Math.max(5, Math.round(m / 5) * 5); const h = Math.floor(m / 60), r = m % 60; return (h ? h + ' ч' : '') + (h && r ? ' ' : '') + (r || !h ? r + ' мин' : ''); };
+  const hrs = h => h < 1 ? Math.round(h * 60) + ' мин' : String(Math.round(h * 2) / 2).replace('.', ',') + ' ч';
+  const legText = l => (exact ? '' : '≈ ') + num(l.km) + ' км · ' + dur(l.min);
+  const places = n => n + ' ' + plural(n, 'место', 'места', 'мест');
 
   /* ---------- Метки на карте ---------- */
-  const pinsEl = $('pins'), pins = [];
-  let badges = [];
+  const pinsEl = $('pins'), pins = [], marks = [];
   const mk = (cls, html, lat, lon) => {
     const el = document.createElement('button'), w = M.proj(lat, lon);
     el.type = 'button'; el.className = cls; el.innerHTML = html;
     pinsEl.appendChild(el);
     return { el, x: w[0], y: w[1] };
   };
-  const start = mk('start', '<i></i><span>Москва</span>', G.start[0], G.start[1]);
+  const start = mk('start', '<i></i><span>Москва</span>', P.start.at[0], P.start.at[1]);
   start.el.tabIndex = -1;
-  D.stops.forEach(s => s.places.forEach((p, i) => {
-    const c = at(p), m = mk('pin', `<i></i><span>${esc(p.name)}</span>`, c[0], c[1]);
-    m.stop = s.id; m.i = i;
-    m.el.setAttribute('aria-label', p.name);
-    m.el.onclick = () => { if (!M.dragged()) go(s.id, i, true); };
-    pins.push(m);
-  }));
+  cities.forEach(c => {
+    c.places.forEach((p, i) => {
+      const m = mk('pin', `<i></i><span>${esc(p.name)}</span>`, p.at[0], p.at[1]);
+      m.city = c.id; m.i = i; m.p = p;
+      m.el.setAttribute('aria-label', p.name);
+      m.el.onclick = () => { if (!M.dragged()) go(c.id, i, true); };
+      pins.push(m);
+    });
+    const b = mk('badge', `<b></b><span>${esc(c.name)}</span>`, c.at[0], c.at[1]);
+    b.city = c.id;
+    b.el.setAttribute('aria-label', c.name);
+    b.el.onclick = () => { if (!M.dragged()) go(c.id, null); };
+    marks.push(b);
+  });
 
   /* ---------- Линия маршрута: сначала схема, затем дороги от OSRM ---------- */
-  const lines = {};
+  const lineCache = {}, homeCache = {};
+  let line = null, lineT = 0;
   const world = a => { const f = new Float64Array(a.length * 2); a.forEach((p, i) => { const w = M.proj(p[0], p[1]); f[2 * i] = w[0]; f[2 * i + 1] = w[1]; }); return f; };
   const decode = s => {
     const out = [];
@@ -197,16 +273,22 @@
     while (i < s.length) { la += next(); lo += next(); out.push([la / 1e5, lo / 1e5]); }
     return out;
   };
-  const osrm = pts => fetch('https://router.project-osrm.org/route/v1/driving/' + pts.map(p => p[1] + ',' + p[0]).join(';') + '?overview=full&geometries=polyline')
-    .then(r => r.json()).then(j => { if (j.code !== 'Ok') throw new Error(j.code); return world(decode(j.routes[0].geometry)); });
-  function route() {
-    const id = cur().id;
-    if (lines[id]) return;
-    const way = [G.start];
-    stops().forEach(s => groups(s, 12).forEach(g => way.push(g[0])));
-    const home = [way[way.length - 1], G.start];
-    const L = lines[id] = { way, out: world(way), back: world(home), real: false };
-    Promise.all([osrm(way), osrm(home)]).then(r => { L.out = r[0]; L.back = r[1]; L.real = true; M.draw(); }).catch(() => {});
+  const osrm = w => ask('/route/v1/driving/' + w.map(p => p[1] + ',' + p[0]).join(';') + '?overview=full&geometries=polyline', j => j.routes && j.routes[0])
+    .then(j => world(decode(j.routes[0].geometry)));
+  function drawRoute(now) {
+    clearTimeout(lineT);
+    if (!route.length) { line = null; M.draw(); return; }
+    const key = route.join('.'), last = route[route.length - 1];
+    const way = [P.start.at].concat(route.map(id => byId[id].at)), home = [way[way.length - 1], P.start.at];
+    const L = line = lineCache[key] || (lineCache[key] = { out: world(way), back: world(home), real: false, asked: false });
+    M.draw();
+    if (L.asked) return;
+    lineT = setTimeout(() => { // пауза, чтобы не дёргать сервер на каждое нажатие
+      L.asked = true;
+      const h = homeCache[last] || (homeCache[last] = osrm(home));
+      h.catch(() => { delete homeCache[last]; });
+      Promise.all([osrm(way), h]).then(r => { L.out = r[0]; L.back = r[1]; L.real = true; M.draw(); }).catch(() => { L.asked = false; });
+    }, now ? 0 : 600);
   }
   function path(f) {
     const [W, H] = M.size(), k = 2 ** M.st.z, ox = W / 2 - M.st.x * k, oy = H / 2 - M.st.y * k, m = 40;
@@ -223,30 +305,34 @@
     return d;
   }
   M.onrender = () => {
-    const z = M.st.z, L = lines[cur().id];
+    const z = M.st.z;
     pinsEl.classList.toggle('far', z < 8.6);
     pinsEl.classList.toggle('near', z >= 11.5);
-    [start].concat(pins, badges).forEach(m => {
+    [start].concat(pins, marks).forEach(m => {
       if (m.el.hidden) return;
       const p = M.screen(m.x, m.y);
       m.el.style.transform = `translate(${p[0].toFixed(1)}px,${p[1].toFixed(1)}px)`;
     });
-    const shown = []; // на мелком масштабе прячем номера, которые наезжают друг на друга
-    badges.forEach(b => {
-      const p = M.screen(b.x, b.y), hid = shown.some(q => Math.hypot(q[0] - p[0], q[1] - p[1]) < 22);
-      b.el.classList.toggle('hid', hid);
-      if (!hid) shown.push(p);
+    const taken = []; // на мелком масштабе соседние метки сливаются: номера маршрута в одну «5-6», прочие города прячутся
+    marks.filter(b => !b.el.hidden).sort((a, b) => (a.n < 0) - (b.n < 0) || a.n - b.n).forEach(b => {
+      const p = M.screen(b.x, b.y), on = b.n >= 0, hit = taken.find(q => Math.hypot(q.p[0] - p[0], q.p[1] - p[1]) < (on ? 22 : 15));
+      b.el.classList.toggle('hid', !!hit);
+      if (!hit) taken.push({ p, b, ns: on ? [b.n + 1] : [] });
+      else if (on && hit.ns.length) hit.ns.push(b.n + 1);
     });
-    if (!L) return;
-    const d = path(L.out);
-    $('l-out').setAttribute('d', d); $('l-case').setAttribute('d', d); $('l-back').setAttribute('d', path(L.back));
-    $('lines').classList.toggle('sch', !L.real);
+    taken.forEach(q => {
+      const a = q.ns, t = a.length < 2 ? String(a[0] || '') : a[a.length - 1] - a[0] === a.length - 1 ? a[0] + '-' + a[a.length - 1] : a.join(',');
+      if (q.b.t !== t) { q.b.t = t; q.b.el.firstChild.textContent = t; q.b.el.classList.toggle('multi', a.length > 1); }
+    });
+    const d = line ? path(line.out) : '';
+    $('l-out').setAttribute('d', d); $('l-case').setAttribute('d', d); $('l-back').setAttribute('d', line ? path(line.back) : '');
+    $('lines').classList.toggle('sch', !line || !line.real);
   };
 
   /* ---------- Фото с Wikimedia Commons ---------- */
   const API = 'https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrlimit=12&prop=imageinfo&iiprop=url%7Csize%7Cmime%7Cextmetadata&iiextmetadatafilter=Artist%7CLicenseShortName&iiurlwidth=500&gsrsearch=';
   const plain = h => new DOMParser().parseFromString(h || '', 'text/html').body.textContent.trim().replace(/\s+/g, ' ').slice(0, 60);
-  const cache = {};
+  const cache = {}, wait = {};
   function shots(q, done, i = 0) {
     if (i >= q.length) return done([]);
     fetch(API + encodeURIComponent(q[i] + ' filetype:bitmap')).then(r => r.json()).then(j => {
@@ -264,56 +350,124 @@
       if (!a.length) { box.hidden = true; return; }
       box.innerHTML = a.map(x => `<figure style="width:${Math.round(170 * x.r)}px"><a href="${esc(x.href)}" target="_blank" rel="noopener"><img src="${esc(x.src)}" alt="${esc(box.dataset.n)}" loading="lazy"></a><figcaption>${esc([x.by, x.lic].filter(Boolean).join(' · ') || 'Wikimedia Commons')}</figcaption></figure>`).join('');
     };
-    if (cache[q[0]]) put(cache[q[0]]); else shots(q, a => put(cache[q[0]] = a));
+    const k = q[0];
+    if (cache[k]) put(cache[k]);
+    else if (wait[k]) wait[k].push(put); // тот же запрос уже в пути: ждём его, а не шлём второй
+    else { wait[k] = [put]; shots(q, a => { cache[k] = a; wait[k].forEach(f => f(a)); delete wait[k]; }); }
   }), { rootMargin: '200px' });
 
-  /* ---------- Панель ---------- */
+  /* ---------- Шапка: итоги, готовые наборы, фильтры ---------- */
+  let tot = null, totRaf = 0;
   function head() {
-    const v = cur(), ss = stops(), n = ss.reduce((a, s) => a + s.places.length, 0);
-    $('tabs').innerHTML = D.variants.map((x, i) => `<button type="button" role="tab" aria-selected="${i === state.v}" data-v="${i}"><b>${esc(x.days)}</b><span>${esc(x.name)}</span></button>`).join('');
-    $('stats').textContent = `≈ ${v.km.toLocaleString('ru-RU')} км туда и обратно · ${ss.length} ${plural(ss.length, 'остановка', 'остановки', 'остановок')} · ${n} ${plural(n, 'место', 'места', 'мест')}`;
+    const L = route.length ? legs() : [], cs = route.map(id => byId[id]);
+    const to = { km: L.reduce((a, l) => a + l.km, 0), min: L.reduce((a, l) => a + l.min, 0), h: cs.reduce((a, c) => a + hours(c), 0) };
+    const from = tot || to, t0 = performance.now(), ms = calm || !tot ? 0 : 450;
+    const paint = v => {
+      const days = route.length ? Math.max(1, Math.round((v.min / 60 + v.h) / 11)) : 0, ap = exact ? '' : '≈ ';
+      $('tot').innerHTML = `<div><b>${ap}${num(v.km)} км</b><span>туда и обратно</span></div><div><b>${ap}${num(v.min / 60)} ч</b><span>за рулём</span></div>` +
+        `<div><b>≈ ${num(v.h)} ч</b><span>на осмотр</span></div><div><b>≈ ${days}</b><span>${plural(days, 'день', 'дня', 'дней')}</span></div>`;
+      $('sumbar').innerHTML = route.length ? `${route.length} ${plural(route.length, 'город', 'города', 'городов')} · ${ap}${num(v.km)} км · ${ap}${num(v.min / 60)} ч<span> за рулём</span>` : 'Маршрут пуст';
+    };
+    cancelAnimationFrame(totRaf);
+    const step = t => {
+      const p = ms ? Math.min(1, (t - t0) / ms) : 1, e = 1 - (1 - p) ** 3;
+      paint({ km: from.km + (to.km - from.km) * e, min: from.min + (to.min - from.min) * e, h: from.h + (to.h - from.h) * e });
+      if (p < 1) totRaf = requestAnimationFrame(step);
+    };
+    step(t0);
+    tot = to;
+    $('note').textContent = exact ? '' : 'Пока это оценка по прямой: точные километры и время по дорогам подтянутся сами, когда ответит сервер маршрутов.';
+    const key = route.join('.');
+    $('tabs').innerHTML = P.presets.map(x => `<button type="button" class="chip" data-preset="${x.id}" aria-pressed="${x.route.join('.') === key}">${esc(x.name)}</button>`).join('');
+    $('filt').innerHTML = P.tags.map(t => `<button type="button" class="chip" data-tag="${esc(t[0])}" aria-pressed="${F.has(t[0])}">${esc(t[1])}</button>`).join('');
   }
-  function view() {
-    const v = cur(), ss = stops(), k = ss.findIndex(s => s.id === state.stop), s = ss[k];
-    const leg = x => esc(x.leg[v.id] || x.leg.default);
-    let h;
-    if (!s) {
-      h = `<p class="line">${esc(v.line)}</p><ol class="stops">` +
-        ss.map((x, n) => `<li><button type="button" class="stop" data-stop="${x.id}"><span class="num">${n + 1}</span><span><span class="leg">${leg(x)}</span><span class="name">${esc(x.name)}</span><span class="sum">${esc(x.summary)}</span></span></button></li>`).join('') +
-        `</ol><div class="end"><p class="leg">${esc(v.back.leg)}</p><p><b>Обратно в Москву.</b> ${esc(v.back.text)}</p></div>` +
-        `<details class="tips"><summary>Перед выездом</summary>${D.tips.map(t => `<p><b>${esc(t.title)}.</b> ${esc(t.text)}</p>`).join('')}</details>` +
-        '<p class="fine credit">Километраж и время в пути приблизительные; режим работы музеев, правила на границе и страховку перепроверь перед поездкой. Карта: участники OpenStreetMap. Линия маршрута: OSRM. Фото: Wikimedia Commons.</p>';
-    } else {
-      const nav = (x, t) => x ? `<button type="button" class="back" data-stop="${x.id}">${t.replace('%', esc(x.name))}</button>` : '';
-      h = `<div class="top"><button type="button" class="back" data-stop="">← Весь маршрут</button><p class="leg">${leg(s)}</p><h2><span class="num">${k + 1}</span>${esc(s.name)}</h2><p class="sum">${esc(s.summary)}</p></div><ul class="places">` +
-        s.places.map((p, i) => `<li class="place" data-place="${i}"><h3><button type="button" class="pick">${esc(p.name)}</button></h3><p class="tags">${esc(p.tags.join(' · '))}</p>` +
-          `<div class="photos" data-n="${esc(p.name)}" data-q="${esc(JSON.stringify(at(p).slice(2)))}"></div><p>${esc(p.text)}</p><p class="tip">${esc(p.tip)}</p>` +
-          `<p class="links"><a href="https://yandex.ru/maps/?text=${encodeURIComponent(p.map)}" target="_blank" rel="noopener">Яндекс.Карты</a>${p.site ? `<a href="${esc(p.site)}" target="_blank" rel="noopener">Официальный сайт</a>` : ''}</p></li>`).join('') +
-        `</ul><nav class="next">${nav(ss[k - 1], '← %')}${nav(ss[k + 1], '% →')}</nav>`;
+
+  /* ---------- Панель ---------- */
+  const meta = c => { const n = shown(c).length; return !n ? 'нет мест по фильтру' : (F.size ? `${n} из ${c.places.length} мест` : places(n)) + ' · ≈ ' + hrs(hours(c)) + ' на осмотр'; };
+  const nameOf = k => k ? cities[k - 1].name : P.start.name;
+  function planView() {
+    const L = legs(), opt = route.length > 2 ? better() : null;
+    const row = (id, i) => {
+      const c = byId[id];
+      return `<li class="leg">${legText(L[i])}</li><li class="city${id === fresh ? ' new' : ''}" data-city="${id}"><button type="button" class="open"><span class="num">${i + 1}</span><span><span class="name">${esc(c.name)}</span><span class="meta">${meta(c)}</span></span></button>` +
+        `<span class="acts"><button type="button" data-act="up" aria-label="Раньше по маршруту"${i ? '' : ' disabled'}>↑</button><button type="button" data-act="down" aria-label="Позже по маршруту"${i < route.length - 1 ? '' : ' disabled'}>↓</button><button type="button" data-act="rm" aria-label="Убрать из маршрута">×</button></span></li>`;
+    };
+    const n = route.reduce((a, id) => a + shown(byId[id]).length, 0);
+    let h = `<section class="sec"><h2>Мой маршрут${route.length ? ` <small>${route.length} ${plural(route.length, 'город', 'города', 'городов')}, ${places(n)}${F.size ? ' по фильтру' : ''}</small>` : ''}</h2>` + (route.length
+      ? `<ol class="way"><li class="end">${esc(P.start.name)}</li>${route.map(row).join('')}<li class="leg">${legText(L[L.length - 1])}</li><li class="end">${esc(P.start.name)}</li></ol>`
+      : '<p class="empty">Пока пусто. Добавь города из списка ниже или начни с готового набора.</p>') +
+      (opt && opt.save >= 30 ? `<p class="hint">Если переставить города, выйдет на ${num(opt.save)} км короче. <button type="button" class="text" data-act="sort">Переставить</button></p>` : '') +
+      (route.length ? '<p class="under"><button type="button" class="text" data-act="clear">Очистить маршрут</button></p>' : '') + '</section>';
+    const rest = cities.filter(c => !route.includes(c.id)).map(c => ({ c, d: detour(c.k), n: shown(c).length }));
+    const list = rest.filter(x => x.n).sort((a, b) => a.d.km - b.d.km), gone = rest.length - list.length;
+    const add = x => {
+      const c = x.c, d = x.d, how = !route.length ? `${exact ? '' : '≈ '}${num(KM[0][c.k])} км от Москвы` : d.km < 12 ? '<em>по пути</em>' : `крюк <em>+${num(d.km)} км</em> · +${dur(d.min)}`;
+      return `<li class="city" data-city="${c.id}"><button type="button" class="open"><span class="ring"></span><span><span class="name">${esc(c.name)}</span><span class="meta">${how} · ${F.size ? `${x.n} из ${c.places.length} мест` : places(x.n)}</span><span class="sum">${esc(c.sum)}</span></span></button>` +
+        `<span class="acts"><button type="button" data-act="add" aria-label="Добавить в маршрут: ${esc(c.name)}">+</button></span></li>`;
+    };
+    const group = (t, a) => a.length ? `<section class="sec"><h2>${t}</h2><ul class="more">${a.map(add).join('')}</ul></section>` : '';
+    if (!route.length) h += group('С чего начать', list);
+    else h += group('Почти по пути <small>крюк до 40 км</small>', list.filter(x => x.d.km <= 40)) + group('В стороне от маршрута', list.filter(x => x.d.km > 40));
+    if (gone) h += `<p class="under">Городов без таких мест: ${gone}. <button type="button" class="text" data-act="nofilter">Сбросить фильтр</button></p>`;
+    return h + `<details class="tips"><summary>Перед выездом</summary>${D.tips.map(t => `<p><b>${esc(t.title)}.</b> ${esc(t.text)}</p>`).join('')}</details>` +
+      '<p class="fine credit">Километры и время считаются по дорогам между центральными точками городов и не учитывают остановки, пробки и заезды к местам в окрестностях. Время на осмотр и число дней грубые: это подсказка, а не расписание. Режим работы музеев, правила на границе и страховку перепроверь перед поездкой. Карта: участники OpenStreetMap. Расстояния и линия маршрута: OSRM. Фото: Wikimedia Commons.</p>';
+  }
+  function cityView(c) {
+    const k = route.indexOf(c.id), L = legs(), vis = shown(c), hid = c.places.length - vis.length;
+    let ctx;
+    if (k >= 0) ctx = `<div><dt>Откуда</dt><dd>${esc(k ? byId[route[k - 1]].name : P.start.name)} · ${legText(L[k])}</dd></div><div><dt>Дальше</dt><dd>${esc(k < route.length - 1 ? byId[route[k + 1]].name : P.start.name)} · ${legText(L[k + 1])}</dd></div>`;
+    else {
+      const d = detour(c.k);
+      ctx = route.length ? `<div><dt>Заезд</dt><dd>${d.km < 12 ? 'по пути' : `крюк +${num(d.km)} км · +${dur(d.min)}`}, на участке ${esc(nameOf(d.a))} → ${esc(nameOf(d.b))}</dd></div>` : `<div><dt>Заезд</dt><dd>${legText({ km: KM[0][c.k], min: MIN[0][c.k] })} от Москвы</dd></div>`;
     }
-    $('view').innerHTML = h;
+    ctx += `<div><dt>Осмотр</dt><dd>${vis.length ? '≈ ' + hrs(hours(c)) + ', ' + places(vis.length) : 'нет мест по фильтру'}</dd></div>`;
+    const nav = (id, t) => id ? `<button type="button" class="back" data-go="${id}">${t.replace('%', esc(byId[id].name))}</button>` : '';
+    return `<div class="top"><button type="button" class="back" data-go="">← К маршруту</button><h2>${k >= 0 ? `<span class="num">${k + 1}</span>` : ''}${esc(c.name)}</h2><p class="sum">${esc(c.sum)}</p><dl class="ctx">${ctx}</dl>` +
+      (k >= 0 ? '<button type="button" class="act rm" data-act="rm">Убрать из маршрута</button>' : '<button type="button" class="act" data-act="add">Добавить в маршрут</button>') + '</div><ul class="places">' +
+      c.places.map((p, i) => vis.includes(p) ? `<li class="place" data-place="${i}"><h3><button type="button" class="pick">${esc(p.name)}</button></h3><p class="tags">${esc(p.tags.join(' · '))} · ≈ ${hrs(p.h)}</p>` +
+        `<div class="photos" data-n="${esc(p.name)}" data-q="${esc(JSON.stringify(p.q))}"></div><p>${esc(p.text)}</p><p class="tip">${esc(p.tip)}</p>` +
+        `<p class="links"><a href="https://yandex.ru/maps/?text=${encodeURIComponent(p.map)}" target="_blank" rel="noopener">Яндекс.Карты</a>${p.site ? `<a href="${esc(p.site)}" target="_blank" rel="noopener">Официальный сайт</a>` : ''}</p></li>` : '').join('') + '</ul>' +
+      (hid ? `<p class="under">Скрыто фильтром: ${places(hid)}. <button type="button" class="text" data-act="nofilter">Показать все</button></p>` : '') +
+      (k >= 0 ? `<nav class="next">${nav(route[k - 1], '← %')}${nav(route[k + 1], '% →')}</nav>` : '<p class="under">&nbsp;</p>');
+  }
+  function view(keep) {
+    const c = byId[state.city], pan = $('panel'), y = pan.scrollTop;
+    pan.classList.toggle('incity', !!c);
+    $('view').innerHTML = c ? cityView(c) : planView();
     document.querySelectorAll('.photos').forEach(b => io.observe(b));
+    if (keep) pan.scrollTop = y;
+    fresh = null;
     mark();
   }
   function mark() {
+    const c = byId[state.city];
+    if (c && state.place != null && !shown(c).includes(c.places[state.place])) state.place = null;
     pins.forEach(p => {
-      p.el.classList.toggle('cur', p.stop === state.stop);
-      p.el.classList.toggle('dim', !!state.stop && p.stop !== state.stop);
-      p.el.classList.toggle('on', p.stop === state.stop && p.i === state.place);
+      p.el.hidden = !!F.size && !p.p.tags.some(t => F.has(t));
+      p.el.classList.toggle('cur', p.city === state.city);
+      p.el.classList.toggle('dim', state.city ? p.city !== state.city : !route.includes(p.city));
+      p.el.classList.toggle('on', p.city === state.city && p.i === state.place);
     });
-    badges.forEach(b => b.el.classList.toggle('cur', b.stop === state.stop));
+    marks.forEach(b => {
+      b.n = route.indexOf(b.city);
+      b.t = null;
+      b.el.classList.toggle('off', b.n < 0);
+      b.el.classList.toggle('cur', b.city === state.city);
+      b.el.hidden = b.n < 0 && !shown(byId[b.city]).length;
+    });
     document.querySelectorAll('.place').forEach(e => e.classList.toggle('on', +e.dataset.place === state.place));
-    history.replaceState(null, '', '#' + [cur().id, state.stop, state.place].filter(x => x != null).join('/'));
+    history.replaceState(null, '', '#' + [route.join('.') || '-', state.city, state.place].filter(x => x != null).join('/'));
+    M.draw();
   }
   function focus(now) {
-    const s = D.stops.find(x => x.id === state.stop), pad = Math.min(80, M.size()[0] / 6);
-    if (!s) M.fit(lines[cur().id].way, pad, 9, now);
-    else if (state.place != null) { const c = at(s.places[state.place]); M.fly(c[0], c[1], Math.max(M.st.z, 15), now); }
-    else M.fit(s.places.map(at), pad, 14, now);
+    const c = byId[state.city], pad = Math.min(80, M.size()[0] / 6);
+    if (!c) M.fit([P.start.at].concat((route.length ? route.map(id => byId[id]) : cities).map(x => x.at)), pad, 9, now);
+    else if (state.place != null) { const a = c.places[state.place].at; M.fly(a[0], a[1], Math.max(M.st.z, 15), now); }
+    else M.fit(c.places.map(p => p.at).concat([c.at]), pad, 14, now);
   }
-  function go(stop, place, fromMap) {
-    const same = stop === state.stop;
-    state.stop = stop; state.place = place;
+  function go(city, place, fromMap) {
+    const same = city === state.city;
+    state.city = city; state.place = place;
     if (same) mark();
     else {
       view();
@@ -324,43 +478,68 @@
     const on = fromMap && document.querySelector('.place.on');
     if (on) on.scrollIntoView({ block: 'start', behavior: calm ? 'auto' : 'smooth' });
   }
-  function setVariant() {
-    badges.forEach(b => b.el.remove());
-    badges = [];
-    const act = stops();
-    act.forEach((s, n) => groups(s, 35).forEach(g => {
-      const b = mk('badge', n + 1, g.reduce((a, c) => a + c[0], 0) / g.length, g.reduce((a, c) => a + c[1], 0) / g.length);
-      b.stop = s.id;
-      b.el.setAttribute('aria-label', s.name);
-      b.el.onclick = () => { if (!M.dragged()) go(s.id, null); };
-      badges.push(b);
-    }));
-    pins.forEach(p => { p.el.hidden = !act.some(s => s.id === p.stop); });
-    route(); head();
+  // Любое изменение маршрута: сохранить, пересчитать итоги, перерисовать линию и список
+  function change(next, fit, hold) {
+    const top = () => { const e = hold && document.querySelector('.more'); return e ? e.getBoundingClientRect().top : null; }, y = top();
+    route = valid(next);
+    store.set('route', route.join('.'));
+    drawRoute(); head(); view(true);
+    const y2 = top();
+    if (y != null && y2 != null) { if (phone.matches) scrollBy(0, y2 - y); else $('panel').scrollTop += y2 - y; } // список «что добавить» остаётся под курсором
+    if (fit) focus();
   }
+  function act(a, id) {
+    const i = route.indexOf(id), r = route.slice();
+    if (a === 'add' && i < 0) { r.splice(detour(byId[id].k).i, 0, id); fresh = id; change(r, !state.city, !state.city); }
+    else if (a === 'rm' && i >= 0) { r.splice(i, 1); change(r, !state.city); }
+    else if (a === 'up' && i > 0) { r.splice(i - 1, 0, r.splice(i, 1)[0]); fresh = id; change(r); }
+    else if (a === 'down' && i >= 0 && i < r.length - 1) { r.splice(i + 1, 0, r.splice(i, 1)[0]); fresh = id; change(r); }
+    else if (a === 'sort') change(better().ids, true);
+    else if (a === 'clear') change([], true);
+    else if (a === 'nofilter') { F.clear(); filter(); }
+    const el = id && document.querySelector(`[data-city="${id}"] [data-act="${a}"]`); // фокус остаётся на той же кнопке после перерисовки
+    if (el && !el.disabled) el.focus({ preventScroll: true });
+  }
+  function filter() { store.set('f', [...F].join('|')); head(); view(true); }
 
   /* ---------- События и запуск ---------- */
   $('tabs').onclick = e => {
-    const b = e.target.closest('[data-v]');
-    if (!b || +b.dataset.v === state.v) return;
-    state.v = +b.dataset.v; state.place = null;
-    if (!stops().some(s => s.id === state.stop)) state.stop = null;
-    setVariant(); view(); focus();
+    const b = e.target.closest('[data-preset]');
+    if (!b) return;
+    const was = state.city;
+    state.city = state.place = null;
+    change(P.presets.find(x => x.id === b.dataset.preset).route, true);
+    if (was) $('panel').scrollTop = 0;
+  };
+  $('filt').onclick = e => {
+    const b = e.target.closest('[data-tag]');
+    if (!b) return;
+    if (F.has(b.dataset.tag)) F.delete(b.dataset.tag); else F.add(b.dataset.tag);
+    filter();
   };
   $('view').onclick = e => {
     if (e.target.closest('a')) return;
-    const b = e.target.closest('[data-stop]'), p = e.target.closest('[data-place]');
-    if (b) go(b.dataset.stop || null, null); else if (p) go(state.stop, +p.dataset.place);
+    const a = e.target.closest('[data-act]'), row = e.target.closest('[data-city]'), g = e.target.closest('[data-go]'), p = e.target.closest('[data-place]');
+    if (a) act(a.dataset.act, row ? row.dataset.city : state.city);
+    else if (g) go(g.dataset.go || null, null);
+    else if (row && e.target.closest('.open')) go(row.dataset.city, null);
+    else if (p) go(state.city, +p.dataset.place);
   };
-  const glow = e => { const b = e.type === 'mouseover' && e.target.closest('.stop'); badges.forEach(x => x.el.classList.toggle('hl', !!b && x.stop === b.dataset.stop)); };
+  const glow = e => { const r = e.type === 'mouseover' && e.target.closest('[data-city]'); marks.forEach(x => x.el.classList.toggle('hl', !!r && x.city === r.dataset.city)); };
   $('view').onmouseover = glow; $('view').onmouseleave = glow;
   $('zin').onclick = () => M.zoom(1);
   $('zout').onclick = () => M.zoom(-1);
-  $('zfit').onclick = () => go(null, null);
+  $('zfit').onclick = $('sumbar').onclick = () => go(null, null);
 
-  const h = decodeURIComponent(location.hash.slice(1)).split('/');
-  if (ids.includes(h[0])) state.v = ids.indexOf(h[0]);
-  const s0 = stops().find(s => s.id === h[1]);
-  if (s0) { state.stop = s0.id; if (h[2] && s0.places[+h[2]]) state.place = +h[2]; }
-  setVariant(); view(); focus(true);
+  const h = decodeURIComponent(location.hash.slice(1)).split('/'), pre = P.presets.find(x => x.id === h[0]), saved = store.get('route');
+  if (pre) route = pre.route.slice();
+  else if (h[0] === '-') route = [];
+  else if (h[0] && valid(h[0].split('.')).length) route = valid(h[0].split('.'));
+  else if (saved != null) route = valid(saved.split('.'));
+  else route = P.presets[1].route.slice();
+  if (byId[h[1]]) { state.city = h[1]; if (h[2] && byId[h[1]].places[+h[2]]) state.place = +h[2]; }
+  try { fill.apply(null, JSON.parse(store.get(mkey))); } catch (e) {}
+  drawRoute(true); head(); view(); focus(true);
+  if (!exact) table();
+  window.trip = { state, cities, KM, MIN, get route() { return route; }, get exact() { return exact; } };
 })();
