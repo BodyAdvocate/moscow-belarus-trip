@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Из Москвы в Беларусь на машине</title>
-<meta name="description" content="Интерактивная карта автомаршрута из Москвы по Беларуси: три варианта по длительности, 36 мест с описаниями, фото и ссылками.">
+<title>Из Москвы в Беларусь на машине: конструктор маршрута</title>
+<meta name="description" content="Собери свой автомаршрут из Москвы по Беларуси: 27 городов и 56 мест на карте, километры и время между остановками, фильтры по интересам.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:wght@400;500;600&display=swap">
@@ -16,9 +16,11 @@
 <aside class="panel" id="panel">
 <header class="head">
 <h1>Из Москвы в Беларусь</h1>
-<p class="lead">Маршрут на машине: замки, пуща, ампир Минска и заводские муралы.</p>
-<div class="tabs" id="tabs" role="tablist" aria-label="Длительность поездки"></div>
-<p class="stats" id="stats"></p>
+<p class="lead">Собери свой маршрут и считай километры.</p>
+<div class="tot" id="tot"></div>
+<p class="fine note" id="note"></p>
+<div class="bar"><span>Готовые</span><div class="chips" id="tabs"></div></div>
+<div class="bar"><span>Интересы</span><div class="chips" id="filt"></div></div>
 </header>
 <div id="view"></div>
 </aside>
@@ -28,6 +30,7 @@
 <svg class="lines" id="lines" aria-hidden="true"><path id="l-back"/><path id="l-case"/><path id="l-out"/></svg>
 <div class="pins" id="pins"></div>
 </div>
+<button type="button" class="sumbar" id="sumbar" title="Показать весь маршрут"></button>
 <div class="ctl">
 <button type="button" id="zin" aria-label="Приблизить">+</button>
 <button type="button" id="zout" aria-label="Отдалить">−</button>
@@ -38,6 +41,7 @@
 </div>
 <script src="data.js"></script>
 <script src="geo.js"></script>
+<script src="plan.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
