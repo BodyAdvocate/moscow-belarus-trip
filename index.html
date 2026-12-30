@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Из Москвы в Беларусь на машине: конструктор маршрута</title>
-<meta name="description" content="Собери свой автомаршрут из Москвы по Беларуси: 27 городов и 56 мест на карте, километры и время между остановками, фильтры по интересам.">
+<meta name="description" content="Собери свой автомаршрут по Беларуси из Москвы или другого города: 27 городов и 56 мест на карте, километры и время между остановками, фильтры по интересам.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:wght@400;500;600&display=swap">
@@ -15,8 +15,10 @@
 <div class="app">
 <aside class="panel" id="panel">
 <header class="head">
-<h1>Из Москвы в Беларусь</h1>
-<p class="lead">Собери свой маршрут и считай километры.</p>
+<h1 id="title">Из Москвы в Беларусь</h1>
+<div class="bar"><label for="start">Старт</label><div class="chips"><select class="sel" id="start"></select></div></div>
+<form class="find" id="find" hidden><input type="search" id="q" placeholder="Город или адрес" aria-label="Откуда выезжаешь" autocomplete="off"><button type="submit" class="chip">Найти</button></form>
+<ul class="found" id="found"></ul>
 <div class="tot" id="tot"></div>
 <div class="seg" id="mode" role="group" aria-label="Как считать дорогу"></div>
 <p class="fine split" id="split"></p>
@@ -38,7 +40,9 @@
 <button type="button" id="zin" aria-label="Приблизить">+</button>
 <button type="button" id="zout" aria-label="Отдалить">−</button>
 <button type="button" id="zfit">Весь маршрут</button>
+<button type="button" id="zstyle" title="Сменить вид карты"></button>
 </div>
+<p class="pickbar" id="pickbar" hidden>Нажми на карту, откуда выезжаешь <button type="button">Отмена</button></p>
 <p class="attr">© участники <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a><span id="attr2"></span></p>
 </main>
 </div>

@@ -11,8 +11,8 @@
     const T = 256, Z0 = 4, Z1 = 18, hi = (window.devicePixelRatio || 1) > 1.5;
     const st = { x: 150, y: 82, z: 5 }, imgs = new Map(), ptrs = new Map();
     let W = el.clientWidth, H = el.clientHeight, raf = 0, anim = null, wz = null, wpt = null, moved = 0, pinch = null, lastLoad = 0;
-    let src = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', ok = 0, bad = 0, alt = false;
-    const M = { st, onrender: null, onalt: null };
+    let style = null, ok = 0, bad = 0, failed = false;
+    const M = { st, onrender: null, onfail: null };
     const cz = z => Math.max(Z0, Math.min(Z1, z));
     const draw = () => { if (!raf) raf = requestAnimationFrame(frame); };
     M.draw = draw;
@@ -20,6 +20,8 @@
     M.screen = (x, y) => { const k = 2 ** st.z; return [(x - st.x) * k + W / 2, (y - st.y) * k + H / 2]; };
     M.size = () => [W, H];
     M.dragged = () => moved > 6;
+    M.unproj = (px, py) => { const k = 2 ** st.z, x = (px - W / 2) / k + st.x, y = (py - H / 2) / k + st.y; return [Math.atan(Math.sinh(Math.PI * (1 - 2 * y / T))) * 180 / Math.PI, x / T * 360 - 180]; };
+    M.setStyle = s => { style = s; ok = bad = 0; failed = false; imgs.forEach(i => i.remove()); imgs.clear(); draw(); };
 
     function zoomAt(p, z) {
       z = cz(z);
@@ -28,24 +30,22 @@
     }
 
     function tile(key, z, x, y) {
-      const im = new Image();
+      const im = new Image(), s = style;
       im.draggable = false; im.alt = ''; im.tz = z; im.tx = x; im.ty = y;
-      im.onload = () => { im.ok = true; ok++; im.style.opacity = 1; draw(); };
+      im.onload = () => { if (s !== style) return; im.ok = true; ok++; im.style.opacity = 1; draw(); };
       im.onerror = () => {
+        if (s !== style) return;
         im.bad = true; bad++;
-        if (!alt && !ok && bad > 3) { // OpenStreetMap недоступен: запасной источник тайлов
-          alt = true; src = 'https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png';
-          imgs.forEach(i => i.remove()); imgs.clear();
-          if (M.onalt) M.onalt();
-        }
+        if (!failed && !ok && bad > 3) { failed = true; if (M.onfail) M.onfail(); } // источник тайлов недоступен: снаружи выберут запасной
         draw();
       };
-      im.src = src.replace('{z}', z).replace('{x}', x).replace('{y}', y);
+      im.src = s.url.replace('{s}', 'abcd'[(x + y) % 4]).replace('{r}', hi ? '@2x' : '').replace('{z}', z).replace('{x}', x).replace('{y}', y);
       imgs.set(key, im); layer.appendChild(im);
     }
 
     function tiles(load) {
-      const tz = cz(Math.round(st.z + (hi ? 0.3 : 0))), n = 2 ** tz, k = 2 ** (st.z - tz);
+      if (!style) return;
+      const tz = cz(Math.round(st.z + (hi && !style.url.includes('{r}') ? 0.3 : 0))), n = 2 ** tz, k = 2 ** (st.z - tz);
       const x0 = st.x * n - W / 2 / k, y0 = st.y * n - H / 2 / k, need = new Set();
       let wait = 0;
       for (let y = Math.floor(y0 / T); y <= Math.floor((y0 + H / k) / T); y++) {
@@ -155,7 +155,6 @@
 
   /* ---------- Данные: города, места, расстояния ---------- */
   const M = window.tripMap = createMap($('map'), $('tiles'));
-  M.onalt = () => { $('attr2').textContent = ' · CARTO'; };
   const lib = {};
   D.stops.forEach(s => s.places.forEach(p => { const g = G.places[p.name]; lib[p.name] = Object.assign({}, p, { at: [g[0], g[1]], q: g.slice(2), h: P.hours[p.name] || 1 }); }));
   const cities = P.cities.map((c, i) => Object.assign({}, c, { k: i + 1, places: c.places.map(p => typeof p === 'string' ? lib[p] : p) }));
@@ -163,12 +162,50 @@
   cities.forEach(c => { byId[c.id] = c; });
   const store = { get: k => { try { return localStorage.getItem('mbt.' + k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem('mbt.' + k, v); } catch (e) {} } };
 
-  // Матрица «откуда-куда»: 0 это Москва, дальше города по порядку. Сначала оценка по прямой, затем дороги от OSRM.
-  const pts = [P.start.at].concat(cities.map(c => c.at));
+  // Вид карты: подложки CARTO (чёткие на экранах с высокой плотностью) и стандартная OpenStreetMap
+  const STYLES = [
+    { id: 'voyager', name: 'Цветная', url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', attr: ', © CARTO' },
+    { id: 'light', name: 'Светлая', url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', attr: ', © CARTO' },
+    { id: 'osm', name: 'Подробная', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attr: '' }
+  ];
+  const tried = new Set();
+  let si = Math.max(0, STYLES.findIndex(x => x.id === store.get('map')));
+  function useStyle(i, byUser) {
+    si = i;
+    if (byUser) { tried.clear(); store.set('map', STYLES[i].id); }
+    tried.add(i);
+    M.setStyle(STYLES[i]);
+    $('tiles').className = 'tiles ' + STYLES[i].id;
+    $('attr2').textContent = STYLES[i].attr;
+    $('zstyle').textContent = STYLES[i].name;
+    uiDirty = true;
+  }
+  M.onfail = () => { const n = STYLES.findIndex((x, i) => !tried.has(i)); if (n >= 0) useStyle(n); };
+
+  /* ---------- Старт: откуда выезжаем ---------- */
+  const STARTS = P.starts, DEF = STARTS[0];
+  const clean = t => String(t || '').replace(/[|<>=]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const readStart = v => { // «tver» или «56.8587,35.9176»
+    const known = STARTS.find(x => x.id === v), m = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(v || '');
+    if (known) return known;
+    return m && Math.abs(+m[1]) < 85 && Math.abs(+m[2]) <= 180 ? { id: null, name: 'Своя точка', at: [+m[1], +m[2]] } : null;
+  };
+  const H0 = decodeURIComponent(location.hash.slice(1)).split('/'), hs = H0[0].includes('=') ? [H0[0].split('=')[0], H0[0].split('=').slice(1).join('=')] : [null, H0[0]];
+  let S = DEF, startSig = null;
+  {
+    const sv = (store.get('start') || '').split('|'), kept = readStart(sv[0]);
+    S = (hs[0] != null ? readStart(hs[0]) : hs[1] ? DEF : kept) || DEF; // адрес с маршрутом важнее сохранённого старта
+    if (!S.id && kept && !kept.id && kept.at.join() === S.at.join() && clean(sv[1])) S = { id: null, name: clean(sv[1]), at: S.at };
+  }
+  const fromS = () => S.gen ? 'от ' + S.gen : 'от старта';
+
+  // Матрица «откуда-куда»: 0 это старт, дальше города по порядку. Сначала оценка по прямой, затем дороги от OSRM.
+  const pts = [S.at].concat(cities.map(c => c.at));
   const hav = (a, b) => { const r = Math.PI / 180, x = (b[1] - a[1]) * r * Math.cos((a[0] + b[0]) * r / 2), y = (b[0] - a[0]) * r; return Math.hypot(x, y) * 6371; };
-  const KM = pts.map(a => pts.map(b => hav(a, b) * 1.14)), MIN = KM.map(r => r.map(k => k / (55 + 35 * Math.min(1, k / 250)) * 60));
-  const mkey = 'm' + pts.map(p => p.join()).join(';').split('').reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
-  let exact = false;
+  const est = k => k / (55 + 35 * Math.min(1, k / 250)) * 60;
+  const KM = pts.map(a => pts.map(b => hav(a, b) * 1.14)), MIN = KM.map(r => r.map(est));
+  const mats = {}, keyOf = () => 'm' + pts.map(p => p.join()).join(';').split('').reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+  let exact = false, mkey = '';
   function fill(km, min) {
     if (!Array.isArray(km) || !Array.isArray(min) || km.length !== pts.length || min.length !== pts.length) return false;
     for (let i = 0; i < pts.length; i++) for (let j = 0; j < pts.length; j++) {
@@ -181,11 +218,44 @@
   const ask = (path, ok, i = 0) => fetch(HOSTS[i] + path).then(r => r.json()).then(j => { if (j.code !== 'Ok' || !ok(j)) throw new Error(j.code); return j; })
     .catch(e => { if (i + 1 < HOSTS.length) return ask(path, ok, i + 1); throw e; });
   function table() {
+    const key = mkey;
     ask('/table/v1/driving/' + pts.map(p => p[1] + ',' + p[0]).join(';') + '?annotations=distance,duration', j => j.distances && j.durations)
       .then(j => {
         const km = j.distances.map(r => r.map(v => v == null ? 0 : Math.round(v / 100) / 10)), min = j.durations.map(r => r.map(v => v == null ? 0 : Math.round(v / 6) / 10));
-        if (fill(km, min)) { store.set(mkey, JSON.stringify([km, min])); head(); view(true); }
+        mats[key] = [km, min];
+        store.set('mx', JSON.stringify([key, km, min]));
+        if (key === mkey && fill(km, min)) { head(); view(true); } // ответ на прежний старт только запоминаем
       }).catch(() => {});
+  }
+  // Расстояния для текущего старта: из памяти, иначе оценка и запрос к серверу
+  function matrix() {
+    mkey = keyOf();
+    if (mats[mkey] && fill(mats[mkey][0], mats[mkey][1])) return;
+    exact = false;
+    table();
+  }
+  function setStart(ns) {
+    S = ns;
+    pts[0] = S.at;
+    for (let i = 1; i < pts.length; i++) { KM[0][i] = KM[i][0] = hav(S.at, pts[i]) * 1.14; MIN[0][i] = MIN[i][0] = est(KM[0][i]); }
+    const w = M.proj(S.at[0], S.at[1]);
+    start.x = w[0]; start.y = w[1]; start.el.lastChild.textContent = S.name;
+    [lineCache, homeCache].forEach(c => Object.keys(c).forEach(k => { delete c[k]; }));
+    store.set('start', S.id || S.at.join() + '|' + S.name);
+    matrix();
+    drawRoute(true); head(); view(true); focus();
+  }
+  // Подпись для своей точки: ближайший населённый пункт по данным OpenStreetMap
+  function nameStart() {
+    const at = S.at;
+    fetch('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&accept-language=ru&lat=' + at[0] + '&lon=' + at[1]).then(r => r.json()).then(j => {
+      const a = j.address || {}, n = clean(a.city || a.town || a.village || a.municipality || j.name);
+      if (!n || S.at !== at) return;
+      S = { id: null, name: n, at };
+      start.el.lastChild.textContent = n;
+      store.set('start', at.join() + '|' + n);
+      head(); view(true);
+    }).catch(() => {});
   }
 
   /* ---------- Состояние ---------- */
@@ -193,13 +263,12 @@
   const F = new Set((store.get('f') || '').split('|').filter(t => P.tags.some(x => x[0] === t)));
   let route = [], fresh = null, round = store.get('mode') !== 'one'; // round: считать ли обратную дорогу в Москву
   const valid = a => a.filter((id, i) => byId[id] && a.indexOf(id) === i);
-  const seq = () => [0].concat(route.map(id => byId[id].k), round ? [0] : []);
+  const seq = (ids = route) => [0].concat(ids.map(id => byId[id].k), round ? [0] : []);
   const legs = () => { const s = seq(), out = []; for (let i = 0; i < s.length - 1; i++) out.push({ km: KM[s[i]][s[i + 1]], min: MIN[s[i]][s[i + 1]] }); return out; };
   const shown = c => c.places.filter(p => !F.size || p.tags.some(t => F.has(t)));
   const hours = c => shown(c).reduce((a, p) => a + p.h, 0);
   // Лучшее место для вставки города в текущий порядок и цена такого заезда
-  const detour = k => {
-    const s = seq();
+  const detour = (k, s = seq()) => {
     let best = null;
     for (let i = 0; i < s.length - 1; i++) {
       const a = s[i], b = s[i + 1], d = { km: KM[a][k] + KM[k][b] - KM[a][b], min: MIN[a][k] + MIN[k][b] - MIN[a][b], i, a, b };
@@ -212,9 +281,9 @@
     return best;
   };
   // Тот же набор городов в порядке без лишних петель (перебор разворотов и перестановок)
-  function better() {
+  function better(ids = route) {
     const cost = r => { let s = 0, a = 0; r.forEach(k => { s += KM[a][k]; a = k; }); return s + (round ? KM[a][0] : 0); };
-    const was = route.map(id => byId[id].k), base = cost(was);
+    const was = ids.map(id => byId[id].k), base = cost(was);
     let r = was.slice(), c = base, go = true, guard = 0;
     while (go && guard++ < 60) {
       go = false;
@@ -234,11 +303,30 @@
     return { save: base - cost(r), ids: r.map(k => cities[k - 1].id) };
   }
 
+  // Готовый набор для текущего старта. Не из Москвы порядок подбирается заново, а остановки на подъезде
+  // (Бородино, Вязьма, Смоленск) остаются, только если они почти по пути.
+  const pres = {};
+  function presetRoute(x) {
+    if (S.id === DEF.id) return x.route.slice();
+    const key = [x.id, mkey, exact, round].join();
+    if (!pres[key]) {
+      const ids = better(x.route.filter(id => !P.approach.includes(id))).ids, first = ids.length ? byId[ids[0]].k : 0, pre = [];
+      let a = 0; // подъездные остановки встают в начало пути, от ближних к дальним, если крюк не больше 60 км
+      x.route.filter(id => P.approach.includes(id)).sort((p, q) => KM[0][byId[p].k] - KM[0][byId[q].k]).forEach(id => {
+        const k = byId[id].k;
+        if (KM[a][k] + KM[k][first] - KM[a][first] <= 60) { pre.push(id); a = k; }
+      });
+      pres[key] = pre.concat(ids);
+    }
+    return pres[key].slice();
+  }
+  const setKey = a => a.slice().sort().join('.');
+
   /* ---------- Формат ---------- */
   const num = n => Math.round(n).toLocaleString('ru-RU');
   const dur = m => { m = Math.max(5, Math.round(m / 5) * 5); const h = Math.floor(m / 60), r = m % 60; return (h ? h + ' ч' : '') + (h && r ? ' ' : '') + (r || !h ? r + ' мин' : ''); };
   const hrs = h => h < 1 ? Math.round(h * 60) + ' мин' : String(Math.round(h * 2) / 2).replace('.', ',') + ' ч';
-  const legText = l => (exact ? '' : '≈ ') + num(l.km) + ' км · ' + dur(l.min);
+  const legText = l => l.km < 0.5 ? 'на месте' : (exact ? '' : '≈ ') + num(l.km) + ' км · ' + dur(l.min);
   const places = n => n + ' ' + plural(n, 'место', 'места', 'мест');
 
   /* ---------- Метки на карте ---------- */
@@ -251,7 +339,7 @@
     pinsEl.appendChild(el);
     return { el, x: w[0], y: w[1] };
   };
-  const start = mk('start', '<i></i><span>Москва</span>', P.start.at[0], P.start.at[1]);
+  const start = mk('start', `<i></i><span>${esc(S.name)}</span>`, S.at[0], S.at[1]);
   start.el.tabIndex = -1;
   cities.forEach(c => {
     c.places.forEach((p, i) => {
@@ -317,8 +405,8 @@
     clearTimeout(lineT);
     if (!route.length) { line = home = null; M.draw(); return; }
     const key = route.join('.'), last = route[route.length - 1];
-    const L = line = lineCache[key] || (lineCache[key] = mkLine([P.start.at].concat(route.map(id => byId[id].at))));
-    const B = home = homeCache[last] || (homeCache[last] = mkLine([byId[last].at, P.start.at]));
+    const L = line = lineCache[key] || (lineCache[key] = mkLine([S.at].concat(route.map(id => byId[id].at))));
+    const B = home = homeCache[last] || (homeCache[last] = mkLine([byId[last].at, S.at]));
     M.draw();
     if (L.asked && (B.asked || !round)) return;
     const load = X => {
@@ -454,20 +542,29 @@
     $('note').textContent = exact ? '' : 'Пока это оценка по прямой: точные километры и время по дорогам подтянутся сами, когда ответит сервер маршрутов.';
     if (!route.length) $('split').textContent = '';
     else {
-      const k = byId[route[route.length - 1]].k, back = { km: KM[k][0], min: MIN[k][0] }, way = `${byId[route[route.length - 1]].name} → ${P.start.name}`;
+      const k = byId[route[route.length - 1]].k, back = { km: KM[k][0], min: MIN[k][0] }, way = `${byId[route[route.length - 1]].name} → ${S.name}`;
       $('split').textContent = round
         ? `Туда ${legText({ km: to.km - back.km, min: to.min - back.min })}, обратно (${way}) ${legText(back)}.`
         : `Обратная дорога не считается: это ещё ${legText(back)} (${way}).`;
     }
     $('mode').innerHTML = [['round', 'Туда и обратно'], ['one', 'В одну сторону']].map(m => `<button type="button" class="chip" data-mode="${m[0]}" aria-pressed="${(m[0] === 'round') === round}">${m[1]}</button>`).join('');
-    const key = route.join('.');
-    $('tabs').innerHTML = P.presets.map(x => `<button type="button" class="chip" data-preset="${x.id}" aria-pressed="${x.route.join('.') === key}">${esc(x.name)}</button>`).join('');
+    const sig = (S.id || S.at.join()) + S.name;
+    if (sig !== startSig) { // список пересобирается только при смене старта, чтобы не закрывался под рукой
+      startSig = sig;
+      $('start').innerHTML = STARTS.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('') + (S.id ? '' : `<option value="custom">${esc(S.name)}</option>`) +
+        '<option value="find">Другой город…</option><option value="pick">Указать на карте…</option>';
+      $('start').value = S.id || 'custom';
+      $('title').textContent = S.title || (S.gen ? `Из ${S.gen} в Беларусь` : 'В Беларусь на машине');
+      document.title = $('title').textContent + (S.title || !S.gen ? '' : ' на машине') + ': конструктор маршрута';
+    }
+    const key = setKey(route);
+    $('tabs').innerHTML = P.presets.map(x => `<button type="button" class="chip" data-preset="${x.id}" aria-pressed="${setKey(presetRoute(x)) === key}">${esc(x.name)}</button>`).join('');
     $('filt').innerHTML = P.tags.map(t => `<button type="button" class="chip" data-tag="${esc(t[0])}" aria-pressed="${F.has(t[0])}">${esc(t[1])}</button>`).join('');
   }
 
   /* ---------- Панель ---------- */
   const meta = c => { const n = shown(c).length; return !n ? 'нет мест по фильтру' : (F.size ? `${n} из ${c.places.length} мест` : places(n)) + ' · ≈ ' + hrs(hours(c)) + ' на осмотр'; };
-  const nameOf = k => k ? cities[k - 1].name : P.start.name;
+  const nameOf = k => k ? cities[k - 1].name : S.name;
   function planView() {
     const L = legs(), opt = route.length > 2 ? better() : null;
     const row = (id, i) => {
@@ -477,14 +574,14 @@
     };
     const n = route.reduce((a, id) => a + shown(byId[id]).length, 0);
     let h = `<section class="sec"><h2>Мой маршрут${route.length ? ` <small>${route.length} ${plural(route.length, 'город', 'города', 'городов')}, ${places(n)}${F.size ? ' по фильтру' : ''}</small>` : ''}</h2>` + (route.length
-      ? `<ol class="way"><li class="end">${esc(P.start.name)}</li>${route.map(row).join('')}${round ? `<li class="leg">обратно ${legText(L[L.length - 1])}</li><li class="end">${esc(P.start.name)}</li>` : ''}</ol>`
+      ? `<ol class="way"><li class="end">${esc(S.name)}</li>${route.map(row).join('')}${round ? `<li class="leg">обратно ${legText(L[L.length - 1])}</li><li class="end">${esc(S.name)}</li>` : ''}</ol>`
       : '<p class="empty">Пока пусто. Добавь города из списка ниже или начни с готового набора.</p>') +
       (opt && opt.save >= 30 ? `<p class="hint">Если переставить города, выйдет на ${num(opt.save)} км короче. <button type="button" class="text" data-act="sort">Переставить</button></p>` : '') +
       (route.length ? '<p class="under"><button type="button" class="text" data-act="clear">Очистить маршрут</button></p>' : '') + '</section>';
     const rest = cities.filter(c => !route.includes(c.id)).map(c => ({ c, d: detour(c.k), n: shown(c).length }));
     const list = rest.filter(x => x.n).sort((a, b) => a.d.km - b.d.km), gone = rest.length - list.length;
     const add = x => {
-      const c = x.c, d = x.d, how = !route.length ? `${exact ? '' : '≈ '}${num(KM[0][c.k])} км от Москвы` : d.b == null ? `дальше <em>+${num(d.km)} км</em> · +${dur(d.min)}` : d.km < 12 ? '<em>по пути</em>' : `крюк <em>+${num(d.km)} км</em> · +${dur(d.min)}`;
+      const c = x.c, d = x.d, how = !route.length ? `${exact ? '' : '≈ '}${num(KM[0][c.k])} км ${esc(fromS())}` : d.b == null ? `дальше <em>+${num(d.km)} км</em> · +${dur(d.min)}` : d.km < 12 ? '<em>по пути</em>' : `крюк <em>+${num(d.km)} км</em> · +${dur(d.min)}`;
       return `<li class="city" data-city="${c.id}"><button type="button" class="open"><span class="ring"></span><span><span class="name">${esc(c.name)}</span><span class="meta">${how} · ${F.size ? `${x.n} из ${c.places.length} мест` : places(x.n)}</span><span class="sum">${esc(c.sum)}</span></span></button>` +
         `<span class="acts"><button type="button" data-act="add" aria-label="Добавить в маршрут: ${esc(c.name)}">+</button></span></li>`;
     };
@@ -498,10 +595,10 @@
   function cityView(c) {
     const k = route.indexOf(c.id), L = legs(), vis = shown(c), hid = c.places.length - vis.length;
     let ctx;
-    if (k >= 0) ctx = `<div><dt>Откуда</dt><dd>${esc(k ? byId[route[k - 1]].name : P.start.name)} · ${legText(L[k])}</dd></div><div><dt>Дальше</dt><dd>${L[k + 1] ? `${esc(k < route.length - 1 ? byId[route[k + 1]].name : P.start.name)} · ${legText(L[k + 1])}` : 'конец маршрута'}</dd></div>`;
+    if (k >= 0) ctx = `<div><dt>Откуда</dt><dd>${esc(k ? byId[route[k - 1]].name : S.name)} · ${legText(L[k])}</dd></div><div><dt>Дальше</dt><dd>${L[k + 1] ? `${esc(k < route.length - 1 ? byId[route[k + 1]].name : S.name)} · ${legText(L[k + 1])}` : 'конец маршрута'}</dd></div>`;
     else {
       const d = detour(c.k);
-      ctx = !route.length ? `<div><dt>Заезд</dt><dd>${legText({ km: KM[0][c.k], min: MIN[0][c.k] })} от Москвы</dd></div>`
+      ctx = !route.length ? `<div><dt>Заезд</dt><dd>${legText({ km: KM[0][c.k], min: MIN[0][c.k] })} ${esc(fromS())}</dd></div>`
         : d.b == null ? `<div><dt>Заезд</dt><dd>в конец маршрута: +${num(d.km)} км · +${dur(d.min)} после точки «${esc(nameOf(d.a))}»</dd></div>`
         : `<div><dt>Заезд</dt><dd>${d.km < 12 ? 'по пути' : `крюк +${num(d.km)} км · +${dur(d.min)}`}, на участке ${esc(nameOf(d.a))} → ${esc(nameOf(d.b))}</dd></div>`;
     }
@@ -541,12 +638,12 @@
       b.el.hidden = b.n < 0 && !shown(byId[b.city]).length;
     });
     document.querySelectorAll('.place').forEach(e => e.classList.toggle('on', +e.dataset.place === state.place));
-    history.replaceState(null, '', '#' + [(route.join('.') || '-') + (round ? '' : '~'), state.city, state.place].filter(x => x != null).join('/'));
+    history.replaceState(null, '', '#' + [(S === DEF ? '' : (S.id || S.at.join()) + '=') + (route.join('.') || '-') + (round ? '' : '~'), state.city, state.place].filter(x => x != null).join('/'));
     M.draw();
   }
   function focus(now) {
     const c = byId[state.city], pad = Math.min(80, M.size()[0] / 6);
-    if (!c) M.fit([P.start.at].concat((route.length ? route.map(id => byId[id]) : cities).map(x => x.at)), pad, 9, now);
+    if (!c) M.fit([S.at].concat((route.length ? route.map(id => byId[id]) : cities).map(x => x.at)), pad, 9, now);
     else if (state.place != null) { const a = c.places[state.place].at; M.fly(a[0], a[1], Math.max(M.st.z, 15), now); }
     else M.fit(c.places.map(p => p.at).concat([c.at]), pad, 14, now);
   }
@@ -593,7 +690,7 @@
     if (!b) return;
     const was = state.city;
     state.city = state.place = null;
-    change(P.presets.find(x => x.id === b.dataset.preset).route, true);
+    change(presetRoute(P.presets.find(x => x.id === b.dataset.preset)), true);
     if (was) $('panel').scrollTop = 0;
   };
   $('mode').onclick = e => {
@@ -605,6 +702,50 @@
     const el = $('mode').querySelector('[aria-pressed=true]');
     if (el) el.focus({ preventScroll: true });
   };
+  // Смена старта: город из списка, поиск по названию или точка на карте
+  let picking = false, found = [];
+  function pick(on) {
+    picking = on;
+    $('map').classList.toggle('picking', on);
+    $('pickbar').hidden = !on;
+    if (!on && $('start').value === 'pick') $('start').value = S.id || 'custom';
+  }
+  $('start').onchange = e => {
+    const v = e.target.value, known = STARTS.find(x => x.id === v);
+    pick(v === 'pick');
+    $('find').hidden = v !== 'find'; $('found').innerHTML = '';
+    if (known) setStart(known);
+    else if (v === 'find') $('q').focus();
+    else if (v === 'custom') $('start').value = 'custom';
+  };
+  $('map').addEventListener('click', e => {
+    if (!picking || M.dragged()) return;
+    const r = $('map').getBoundingClientRect(), ll = M.unproj(e.clientX - r.left, e.clientY - r.top);
+    pick(false);
+    setStart({ id: null, name: 'Своя точка', at: [+ll[0].toFixed(4), +ll[1].toFixed(4)] });
+    nameStart();
+  });
+  $('pickbar').onclick = e => { if (e.target.closest('button')) pick(false); };
+  addEventListener('keydown', e => { if (e.key === 'Escape' && picking) pick(false); });
+  $('find').onsubmit = e => {
+    e.preventDefault();
+    const q = $('q').value.trim(), box = $('found');
+    if (!q) return;
+    box.innerHTML = '<li class="fine">Ищу…</li>';
+    fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ru&q=' + encodeURIComponent(q)).then(r => r.json()).then(a => {
+      found = (Array.isArray(a) ? a : []).filter(x => isFinite(+x.lat) && isFinite(+x.lon) && Math.abs(+x.lat) < 85)
+        .map(x => ({ name: clean(x.name || String(x.display_name || '').split(',')[0]), more: String(x.display_name || '').split(',').slice(1, 4).join(',').trim(), at: [+(+x.lat).toFixed(4), +(+x.lon).toFixed(4)] })).filter(x => x.name);
+      box.innerHTML = found.length ? found.map((x, i) => `<li><button type="button" class="hit" data-hit="${i}"><b>${esc(x.name)}</b> <span>${esc(x.more)}</span></button></li>`).join('')
+        : '<li class="fine">Ничего не нашлось. Попробуй другое название или укажи точку на карте.</li>';
+    }).catch(() => { box.innerHTML = '<li class="fine">Поиск сейчас недоступен. Выбери «Указать на карте».</li>'; });
+  };
+  $('found').onclick = e => {
+    const b = e.target.closest('[data-hit]'), x = b && found[+b.dataset.hit];
+    if (!x) return;
+    $('find').hidden = true; $('found').innerHTML = ''; $('q').value = '';
+    setStart(STARTS.find(k => k.name.toLowerCase() === x.name.toLowerCase() && hav(k.at, x.at) < 25) || { id: null, name: x.name, at: x.at });
+  };
+  $('zstyle').onclick = () => useStyle((si + 1) % STYLES.length, true);
   $('filt').onclick = e => {
     const b = e.target.closest('[data-tag]');
     if (!b) return;
@@ -625,17 +766,21 @@
   $('zout').onclick = () => M.zoom(-1);
   $('zfit').onclick = $('sumbar').onclick = () => go(null, null);
 
-  const h = decodeURIComponent(location.hash.slice(1)).split('/');
+  try { const c = JSON.parse(store.get('mx')); mats[c[0]] = [c[1], c[2]]; } catch (e) {}
+  try { Object.keys(localStorage).forEach(k => { if (/^mbt\.m\d+$/.test(k)) localStorage.removeItem(k); }); } catch (e) {} // кэш прошлой версии
+  matrix();
+  const h = H0.slice();
+  h[0] = hs[1];
   if (h[0]) { round = !h[0].endsWith('~'); h[0] = h[0].replace(/~$/, ''); } // «~» в адресе: считать в одну сторону
   const pre = P.presets.find(x => x.id === h[0]), saved = store.get('route');
-  if (pre) route = pre.route.slice();
+  if (pre) route = presetRoute(pre);
   else if (h[0] === '-') route = [];
   else if (h[0] && valid(h[0].split('.')).length) route = valid(h[0].split('.'));
   else if (saved != null) route = valid(saved.split('.'));
-  else route = P.presets[1].route.slice();
+  else route = presetRoute(P.presets[1]);
   if (byId[h[1]]) { state.city = h[1]; if (h[2] && byId[h[1]].places[+h[2]]) state.place = +h[2]; }
-  try { fill.apply(null, JSON.parse(store.get(mkey))); } catch (e) {}
+  useStyle(si);
   drawRoute(true); head(); view(); focus(true);
-  if (!exact) table();
-  window.trip = { state, cities, KM, MIN, get route() { return route; }, get exact() { return exact; }, get round() { return round; } };
+  if (!S.id && S.name === 'Своя точка') nameStart();
+  window.trip = { state, cities, KM, MIN, get route() { return route; }, get exact() { return exact; }, get round() { return round; }, get start() { return S; } };
 })();
