@@ -162,25 +162,18 @@
   cities.forEach(c => { byId[c.id] = c; });
   const store = { get: k => { try { return localStorage.getItem('mbt.' + k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem('mbt.' + k, v); } catch (e) {} } };
 
-  // Вид карты: подложки CARTO (чёткие на экранах с высокой плотностью) и стандартная OpenStreetMap
-  const STYLES = [
-    { id: 'voyager', name: 'Цветная', url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', attr: ', © CARTO' },
-    { id: 'light', name: 'Светлая', url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', attr: ', © CARTO' },
-    { id: 'osm', name: 'Подробная', url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attr: '' }
-  ];
-  const tried = new Set();
-  let si = Math.max(0, STYLES.findIndex(x => x.id === store.get('map')));
+  // Вид карты: тайлы OpenStreetMap в двух оформлениях (разница только в CSS-фильтре, тайлы те же)
+  const STYLES = [{ id: 'color', name: 'Цветная' }, { id: 'light', name: 'Светлая' }];
+  const SRC = ['https://tile.openstreetmap.org/{z}/{x}/{y}.png', 'https://tile.openstreetmap.de/{z}/{x}/{y}.png']; // второй адрес запасной
+  let si = Math.max(0, STYLES.findIndex(x => x.id === store.get('map'))), src = 0;
   function useStyle(i, byUser) {
     si = i;
-    if (byUser) { tried.clear(); store.set('map', STYLES[i].id); }
-    tried.add(i);
-    M.setStyle(STYLES[i]);
+    if (byUser) store.set('map', STYLES[i].id);
     $('tiles').className = 'tiles ' + STYLES[i].id;
-    $('attr2').textContent = STYLES[i].attr;
     $('zstyle').textContent = STYLES[i].name;
     uiDirty = true;
   }
-  M.onfail = () => { const n = STYLES.findIndex((x, i) => !tried.has(i)); if (n >= 0) useStyle(n); };
+  M.onfail = () => { if (src + 1 < SRC.length) M.setStyle({ url: SRC[++src] }); };
 
   /* ---------- Старт: откуда выезжаем ---------- */
   const STARTS = P.starts, DEF = STARTS[0];
@@ -779,6 +772,7 @@
   else if (saved != null) route = valid(saved.split('.'));
   else route = presetRoute(P.presets[1]);
   if (byId[h[1]]) { state.city = h[1]; if (h[2] && byId[h[1]].places[+h[2]]) state.place = +h[2]; }
+  M.setStyle({ url: SRC[0] });
   useStyle(si);
   drawRoute(true); head(); view(); focus(true);
   if (!S.id && S.name === 'Своя точка') nameStart();
