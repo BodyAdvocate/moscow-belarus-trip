@@ -132,8 +132,9 @@ h3{margin:0;font:600 20px/1.25 var(--serif)}
 .map.drag{cursor:grabbing}
 .map.picking{cursor:crosshair}
 .picking .pins button{pointer-events:none}
-.tiles{position:absolute;inset:0}
-.tiles.osm{filter:saturate(.3) contrast(.94) brightness(1.04)}
+.tiles{position:absolute;inset:0;isolation:isolate}
+.tiles.color{filter:saturate(.85) brightness(1.02)}
+.tiles.light{filter:saturate(.3) contrast(.94) brightness(1.04)}
 .tiles img{position:absolute;left:0;top:0;max-width:none;opacity:0;pointer-events:none}
 .lines{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;fill:none;stroke-linecap:round;stroke-linejoin:round}
 #l-case{stroke:#fff;stroke-width:7;opacity:.9}
